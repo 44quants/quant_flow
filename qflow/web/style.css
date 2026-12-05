@@ -40,7 +40,9 @@ textarea { resize: vertical; }
 #topbar { display: flex; align-items: center; gap: 18px; height: 52px;
   padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--line);
   position: sticky; top: 0; z-index: 60; }
-#brand { font-weight: 700; letter-spacing: .5px; display: flex; align-items: center; gap: 9px; }
+#brand { font-weight: 700; letter-spacing: -.5px; color: #fff;
+  display: flex; align-items: center; gap: 9px; }
+#brand .b-flow { color: #22d3ee; }
 #brand .brand-logo { width: 26px; height: 26px; display: block; }
 #nav { display: flex; gap: 4px; flex: 1; }
 #nav a { color: var(--dim); padding: 6px 12px; border-radius: 8px; }
