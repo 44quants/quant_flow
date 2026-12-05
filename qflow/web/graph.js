@@ -8,6 +8,7 @@ export class Graph {
   constructor(svg, opts = {}) {
     this.svg = svg;
     this.editable = opts.editable !== false;
+    svg.classList.toggle('ro', !this.editable);  // read-only: click not drag
     this.onSelect = opts.onSelect || (() => {});
     this.onChange = opts.onChange || (() => {});
     this.nodes = new Map();   // id -> {id,kind,x,y,w,h,props}
@@ -313,6 +314,7 @@ export class Graph {
         const n = this.nodes.get(id);
         const p = this._evPos(ev);
         this._drag = { id, dx: p.x - n.x, dy: p.y - n.y };
+        this.svg.style.cursor = 'grabbing';
       }
       this.sel = { type: 'node', id };
       this.onSelect(this.sel);
@@ -328,6 +330,7 @@ export class Graph {
     ev.preventDefault();  // stop text selection during pan
     this._mode = 'pan';
     this._pan = { x: ev.clientX, y: ev.clientY, tx: this.view.tx, ty: this.view.ty };
+    this.svg.style.cursor = 'grabbing';
     if (this.sel) { this.sel = null; this.onSelect(null); this.render(); }
   }
   _move(ev) {
@@ -371,6 +374,7 @@ export class Graph {
     }
     if (this._mode === 'drag') this.onChange();
     this._mode = null; this._drag = null; this._from = null;
+    this.svg.style.cursor = '';
     if (this._pointers.size < 2) this._pinch = null;
   }
   _wheel(ev) {

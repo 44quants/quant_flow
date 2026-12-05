@@ -120,7 +120,7 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
   flex: 1; min-width: 0; }
 #canvas { position: absolute; inset: 0; width: 100%; height: 100%;
   touch-action: none; display: block; user-select: none;
-  -webkit-user-select: none; }
+  -webkit-user-select: none; cursor: all-scroll; }
 #props { background: var(--panel); border-left: 1px solid var(--line);
   padding: 14px; overflow-y: auto; font-size: 12px; width: 280px; flex: none; }
 #props h4 { margin: 0 0 10px; font-size: 12px; }
@@ -166,6 +166,7 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 @keyframes dash { to { stroke-dashoffset: -12; } }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 18; }
 .node { cursor: grab; }
+#canvas.ro .node { cursor: pointer; }
 .node .body { fill: var(--node-script); stroke: var(--line); stroke-width: 1.5; rx: 10; }
 .node.agent .body { fill: var(--node-agent); stroke: #3a6f96; }
 .node.sel .body { stroke: var(--accent); stroke-width: 2; }
