@@ -1,8 +1,39 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <!-- QuantFlow mark — "Q" from two rounded rectangles: big = the O, small = the tail -->
-  <rect x="10" y="9" width="40" height="40" rx="12" fill="#101a26"
-        stroke="#4fd6e8" stroke-width="5"/>
-  <rect x="30" y="34" width="24" height="10" rx="5" fill="#d9a441"
-        transform="rotate(45 42 39)"/>
+  <!-- QuantFlow mark — "Q" from a broken ring + flow-arrow tail.
+       Cyan arc (top-left) / violet arc (bottom) + inner node graph. -->
+  <defs>
+    <linearGradient id="qfCyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#41dcf4"/>
+      <stop offset="1" stop-color="#20c1db"/>
+    </linearGradient>
+    <linearGradient id="qfViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c5cf0"/>
+      <stop offset="1" stop-color="#8f63f5"/>
+    </linearGradient>
+    <linearGradient id="qfTail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#4f7df0"/>
+    </linearGradient>
+  </defs>
+  <!-- inner node graph -->
+  <g stroke="#9fd8ea" stroke-width="1.4" opacity=".85">
+    <line x1="23" y1="33.5" x2="24" y2="22"/>
+    <line x1="23" y1="33.5" x2="34" y2="32"/>
+    <line x1="24" y1="22" x2="34" y2="32"/>
+    <line x1="24" y1="22" x2="38.5" y2="24.5"/>
+    <line x1="38.5" y1="24.5" x2="34" y2="32"/>
+  </g>
+  <circle cx="24" cy="22" r="2.2" fill="#7de3f4"/>
+  <circle cx="38.5" cy="24.5" r="2" fill="#a78bfa"/>
+  <circle cx="34" cy="32" r="2" fill="#a78bfa"/>
+  <circle cx="23" cy="33.5" r="2.4" fill="#7de3f4"/>
+  <!-- ring: cyan top-left arc + violet bottom arc, gaps at right and lower-left -->
+  <path d="M 11.7 24.6 A 21 21 0 0 1 50.2 19.5" fill="none"
+        stroke="url(#qfCyan)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 50.2 40.5 A 21 21 0 0 1 12.3 37.2" fill="none"
+        stroke="url(#qfViolet)" stroke-width="6" stroke-linecap="round"/>
+  <!-- flow-arrow tail -->
+  <path d="M 31 36 L 47.5 52.5" stroke="url(#qfTail)" stroke-width="7" stroke-linecap="round"/>
+  <path d="M 55 57 L 45 54 L 52 47 Z" fill="url(#qfTail)"/>
 </svg>

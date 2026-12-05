@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 250 64" xmlns="http://www.w3.org/2000/svg">
+  <!-- QuantFlow lockup — sygnet + wordmark for headers/handoffs. -->
+  <defs>
+    <linearGradient id="lCyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#41dcf4"/>
+      <stop offset="1" stop-color="#20c1db"/>
+    </linearGradient>
+    <linearGradient id="lViolet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7c5cf0"/>
+      <stop offset="1" stop-color="#8f63f5"/>
+    </linearGradient>
+    <linearGradient id="lTail" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b5cf6"/>
+      <stop offset="1" stop-color="#4f7df0"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(3,3) scale(0.91)">
+    <g stroke="#9fd8ea" stroke-width="1.4" opacity=".85">
+      <line x1="23" y1="33.5" x2="24" y2="22"/>
+      <line x1="23" y1="33.5" x2="34" y2="32"/>
+      <line x1="24" y1="22" x2="34" y2="32"/>
+      <line x1="24" y1="22" x2="38.5" y2="24.5"/>
+      <line x1="38.5" y1="24.5" x2="34" y2="32"/>
+    </g>
+    <circle cx="24" cy="22" r="2.2" fill="#7de3f4"/>
+    <circle cx="38.5" cy="24.5" r="2" fill="#a78bfa"/>
+    <circle cx="34" cy="32" r="2" fill="#a78bfa"/>
+    <circle cx="23" cy="33.5" r="2.4" fill="#7de3f4"/>
+    <path d="M 11.7 24.6 A 21 21 0 0 1 50.2 19.5" fill="none"
+          stroke="url(#lCyan)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M 50.2 40.5 A 21 21 0 0 1 12.3 37.2" fill="none"
+          stroke="url(#lViolet)" stroke-width="6" stroke-linecap="round"/>
+    <path d="M 31 36 L 47.5 52.5" stroke="url(#lTail)" stroke-width="7" stroke-linecap="round"/>
+    <path d="M 55 57 L 45 54 L 52 47 Z" fill="url(#lTail)"/>
+  </g>
+  <text x="70" y="42" font-family="'Space Grotesk','Segoe UI',system-ui,sans-serif"
+        font-size="30" font-weight="700" fill="#f4f7fb">Quant<tspan fill="#35d4ec">Flow</tspan></text>
+</svg>
