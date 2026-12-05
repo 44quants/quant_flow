@@ -113,6 +113,8 @@ async function viewRun(id) {
     onSelect: sel => sel?.type === 'node' ? pin(sel.id) : unpin() });
 
   let flowSpec = null, pinned = null, stick = true, hdr = '';
+  let focus = null, manual = false;        // which node's log the trace tails
+  const offsets = {}, startedAt = {};      // nid -> next line / start ms
   const t0 = Date.now();
   const nidColors = {};
   const ncol = nid => nidColors[nid] ??=
@@ -124,6 +126,7 @@ async function viewRun(id) {
     if (/\b(ok|success|done|completed|pushed|settled)\b/i.test(t)) return 'ok';
     return '';
   }
+  const fmtDur = ms => { const s = Math.round(ms / 1000); return s >= 60 ? `${(s / 60) | 0}m${s % 60}s` : `${s}s`; };
   function pushLn(cls, nid, text, ts) {
     const t = $('#trace'); if (!t) return;
     const time = ts || new Date().toTimeString().slice(0, 8);
@@ -132,13 +135,13 @@ async function viewRun(id) {
       (nid ? `<span class="ntag" style="color:${ncol(nid)}">${esc(nid)}</span>` : '') +
       `<span class="lmsg">${esc(text)}</span>`;
     t.appendChild(div);
-    while (t.children.length > 3000) t.firstChild.remove();
+    while (t.children.length > 4000) t.firstChild.remove();
     if (stick) t.scrollTop = t.scrollHeight;
   }
   const backbuf = [];
   function feed(cls, nid, text, ts) {
     backbuf.push({ cls, nid, text, ts });
-    if (backbuf.length > 4000) backbuf.shift();
+    if (backbuf.length > 6000) backbuf.shift();
     if (!pinned || nid === pinned) pushLn(cls, nid, text, ts);
   }
   function shell() {
@@ -153,14 +156,34 @@ async function viewRun(id) {
     backbuf.forEach(b => pushLn(b.cls, b.nid, b.text, b.ts));
     const t = $('#trace'); if (t) t.scrollTop = t.scrollHeight;
   }
-  async function pin(nid) {
-    pinned = nid; stick = true; shell();
-    const r = await api.get(`/api/runs/${id}/logs/${nid}`);
-    for (const l of (r.log || '(no log yet)').split('\n'))
-      pushLn(sev(l), nid, l);
-    const t = $('#trace'); if (t) t.scrollTop = t.scrollHeight;
+
+  // incremental tail of the focused node's log — the file is the replay
+  // buffer, so a late-joining page still sees the step's whole output
+  async function tail(nid) {
+    nid = nid || focus;
+    if (!nid) return;
+    const off = offsets[nid] ?? 0;
+    const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=${off}`);
+    const lines = r.lines ?? (r.log ? r.log.split('\n').slice(off) : null);
+    if (lines && lines.length) {
+      const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
+      for (const raw of lines) {
+        const l = raw.replace(ANSI, '').replace(/\s+$/, '');
+        if (l.startsWith('$ bwrap ') || l.startsWith('# cwd=')) continue;  // plumbing header
+        feed(sev(l), nid, l);
+      }
+      offsets[nid] = r.total;
+    }
   }
-  function unpin() { if (!pinned) return; pinned = null; stick = true; shell(); replay(); }
+  function pin(nid) {
+    pinned = nid; manual = true; focus = nid;
+    backbuf.length = 0; offsets[nid] = 0;
+    shell();
+    feed('ev dim', '', `─── log: ${nid} ───`);
+    tail(nid);
+  }
+  function unpin() { if (!pinned) return; pinned = null; manual = false;
+    focus = null; shell(); replay(); }
 
   async function load() {
     const d = await api.get(`/api/runs/${id}`);
@@ -169,38 +192,54 @@ async function viewRun(id) {
       g.loadSpec({ nodes: flowSpec.nodes || [], edges: flowSpec.edges || [] });
     }
     const states = d.status?.nodes || {};
-    for (const [nid, ns] of Object.entries(states)) g.setNodeState(nid, ns.status);
+    let runningNid = null;
+    for (const [nid, ns] of Object.entries(states)) {
+      g.setNodeState(nid, ns.status);
+      if (ns.status === 'running') { runningNid = nid; if (!startedAt[nid]) startedAt[nid] = Date.parse(ns.started_at || '') || Date.now(); }
+    }
     const el_ = ((Date.now() - t0) / 1000) | 0;
-    hdr = `run <b>${id}</b> · ${esc(d.run.flow_id)} · <span class="st ${d.run.status}">${d.run.status}</span>` +
+    const cur = focus ? ` · <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}` : '';
+    hdr = `run <b>${id}</b> · ${esc(d.run.flow_id)} · <span class="st ${d.run.status}">${d.run.status}</span>${cur}` +
       `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
-    // synthesize history for nodes that finished before we arrived
     if (!load.seeded) {
       load.seeded = true;
       for (const n of (d.nodes || []).slice().sort((a, b) =>
         String(a.finished_at || '').localeCompare(String(b.finished_at || '')))) {
         const ts = (n.finished_at || n.started_at || '').slice(11, 19);
-        if (n.status === 'done') feed('ev ok', n.node_id, `✓ done ${(JSON.parse(n.detail_json || '{}').duration_s ?? '') + 's'}`, ts);
-        else if (n.status === 'failed') feed('ev err', n.node_id, '✕ failed', ts);
+        const dur = JSON.parse(n.detail_json || '{}').duration_s;
+        if (n.status === 'done') feed('ev ok', n.node_id, `✓ done${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
+        else if (n.status === 'failed') feed('ev err', n.node_id, `✕ failed${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
         else if (n.status === 'running') feed('ev run', n.node_id, '▸ running…', ts);
         else if (n.status === 'skipped') feed('ev dim', n.node_id, '⊘ skipped', ts);
       }
+      // auto-focus whatever is running — its log streams in
+      if (runningNid && !manual) { focus = runningNid; tail(runningNid); }
     }
+    if (runningNid && !manual && !focus) { focus = runningNid; tail(runningNid); }
   }
   await load();
-  const tick = setInterval(() => { const e = $('.loghdr .elapsed'); if (e) { const s = ((Date.now() - t0) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; } }, 1000);
+  const tick = setInterval(() => {
+    const e = $('.loghdr .elapsed');
+    if (e) { const s = ((Date.now() - t0) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; }
+    if (focus) tail();
+  }, 1500);
   const es = subscribe(ev => {
     if (ev.run_id && ev.run_id !== id) return;
     if (ev.type === 'node_start') {
       g.setNodeState(ev.node, 'running');
+      startedAt[ev.node] = Date.now();
       feed('ev run', ev.node, '▸ started');
+      if (!manual) { focus = ev.node; tail(ev.node); }
     }
     if (ev.type === 'node_end') {
       g.setNodeState(ev.node, ev.status);
+      const dur = startedAt[ev.node] ? ' ' + fmtDur(Date.now() - startedAt[ev.node]) : '';
       feed(ev.status === 'done' ? 'ev ok' : ev.status === 'skipped' ? 'ev dim' : 'ev err',
-        ev.node, `${ev.status === 'done' ? '✓' : ev.status === 'skipped' ? '⊘' : '✕'} ${ev.status}`);
+        ev.node, `${ev.status === 'done' ? '✓' : ev.status === 'skipped' ? '⊘' : '✕'} ${ev.status}${dur}`);
+      if (focus === ev.node) setTimeout(() => tail(ev.node), 1500);  // flush trailing output
+      load();
     }
-    if (ev.type === 'log') feed(sev(ev.line), ev.node, ev.line);
     if (ev.type === 'warn') feed('ev warn', ev.node, `⚠ ${ev.msg || ''}`);
     if (ev.type === 'run_done') { feed('ev fin', '', `■ run ${ev.status || 'done'}`); load(); }
   });

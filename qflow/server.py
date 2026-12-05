@@ -142,6 +142,10 @@ def create_app(cfg: Config) -> FastAPI:
     @app.on_event("shutdown")
     async def _stop() -> None:
         sched.stop()
+        # reap in-flight runs — otherwise SIGTERM leaves executor threads
+        # (and their bwrap/opencode children) as zombies burning GPU
+        for handle in list(mgr.handles.values()):
+            handle.request_stop()
 
     # ------------------------------------------------------------ flows
 
@@ -267,11 +271,16 @@ def create_app(cfg: Config) -> FastAPI:
         return {"ok": mgr.stop(run_id)}
 
     @app.get("/api/runs/{run_id}/logs/{node_id}")
-    def run_log(run_id: str, node_id: str):
+    def run_log(run_id: str, node_id: str, offset: int = 0):
         p = cfg.runs_dir / run_id / "logs" / f"{node_id}.log"
         if not p.exists():
             return JSONResponse({"error": "no such log"}, 404)
-        return {"log": p.read_text()}
+        text = p.read_text()
+        lines = text.splitlines()
+        out = {"lines": lines[offset:], "total": len(lines)}
+        if not offset:
+            out["log"] = text  # full-text form for one-shot fetches
+        return out
 
     # ------------------------------------------------------------ SSE
 
