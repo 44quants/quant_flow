@@ -8,6 +8,24 @@ runnable, schedulable flow. Same stack as QuantSieve: `uv` + FastAPI + SQLite
 + dependency-free vanilla JS + typer CLI. Command: `qflow`. Server:
 `qflow serve` → `127.0.0.1:8400`. Target platform: Linux (Omarchy/Arch first).
 
+## Tech stack
+
+| layer | choice | why |
+|-------|--------|-----|
+| backend | Python 3.12+ / `uv`, FastAPI + uvicorn, stdlib `sqlite3`, typer | QuantSieve-proven; SSE, REST, CLI share one codebase |
+| specs | PyYAML + hand-rolled validator (`spec.py`) | git-friendly flows, same pattern as QuantSieve tests |
+| scheduler | `croniter` (tiny dep) or vendored parser | cron semantics without writing a cron engine |
+| agents | `opencode run --agent` headless, ollama HTTP API | existing toolchain; opencode.jsonc limits carry over |
+| sandbox | `bubblewrap`, `nvidia-smi`, `ollama ps` | real kernel namespaces, not regexes |
+| canvas | **vanilla JS + SVG + Pointer Events**, no build | <100 nodes, ~6 kinds; CSS styling free; touch via unified pointer events |
+| canvas escape hatch | **React Flow** (Langflow/Flowise/n8n lineage) | only if vanilla editing proves janky — decided after M4, swap isolated to renderer |
+
+Canvas architecture note: `graph model` (nodes/edges/viewport — pure data)
+and `renderer` (SVG) stay separate modules from day one, so adopting React
+Flow later means replacing the renderer, not the app. ComfyUI is a design
+reference (it proves node-graphs are AI-native), not a dependency — it's a
+whole application, not an embeddable library.
+
 Grounded in prior art: `defcon` and `fomo` both run
 `opencode run --agent X` headless → the agent writes `agent/out/obs.jsonl` →
 deterministic scripts (normalize/publish/git) post-process → bash wraps it all
