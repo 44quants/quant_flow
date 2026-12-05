@@ -277,30 +277,31 @@ class Monitor {
       this.hist[key] = this.hist[key] || [];
       this.hist[key].push(gp.util_pct);
       const cls = gp.util_pct > 85 ? 'hot' : gp.util_pct > 50 ? 'warm' : '';
-      h.push(`<div class="mon"><h5>gpu${gp.index} · ${gp.temp_c}°c · ${gp.power_w}w</h5>
-        <div class="big">${gp.util_pct}%</div>${this.gauge(gp.util_pct, cls)}
-        <div class="row2"><span>vram</span><span>${gp.mem_used_gb}/${gp.mem_total_gb}G</span></div>
+      h.push(`<div class="mon"><h5>gpu${gp.index} · ${Math.round(gp.temp_c)}°c · ${Math.round(gp.power_w)}w</h5>
+        <div class="big">${Math.round(gp.util_pct)}%</div>${this.gauge(gp.util_pct, cls)}
+        <div class="row2"><span>vram</span><span class="v">${gp.mem_used_gb.toFixed(1)}/${gp.mem_total_gb}G</span></div>
         ${this.gauge(100 * gp.mem_used_gb / gp.mem_total_gb)}
         ${this.spark(this.hist[key], 100, 'var(--cyan)')}</div>`);
     }
     if (s.cpu_pct != null) {
       h.push(`<div class="mon"><h5>cpu · ram</h5>
-        <div class="big">${s.cpu_pct}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
-        <div class="row2"><span>mem</span><span>${s.mem?.used_gb}/${s.mem?.total_gb}G</span></div>
+        <div class="big">${Math.round(s.cpu_pct)}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
+        <div class="row2"><span>mem</span><span class="v">${(s.mem?.used_gb || 0).toFixed(1)}/${s.mem?.total_gb}G</span></div>
         ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}</div>`);
     }
     const rx = s.net?.rx_kbs ?? 0, tx = s.net?.tx_kbs ?? 0;
     this.hist.rx.push(rx); this.hist.tx.push(tx);
     const fmt = k => k > 1024 ? (k / 1024).toFixed(1) + 'M' : k.toFixed(0) + 'K';
+    const fmb = m => (m ?? 0).toFixed(2);
     h.push(`<div class="mon"><h5>net · disk</h5>
-      <div class="row2"><span>↓ rx</span><span>${fmt(rx)}/s</span></div>
-      <div class="row2"><span>↑ tx</span><span>${fmt(tx)}/s</span></div>
-      <div class="row2"><span>disk r</span><span>${s.disk?.r_mbs ?? 0}M/s</span></div>
-      <div class="row2"><span>disk w</span><span>${s.disk?.w_mbs ?? 0}M/s</span></div>
+      <div class="row2"><span>↓ rx</span><span class="v">${fmt(rx)}/s</span></div>
+      <div class="row2"><span>↑ tx</span><span class="v">${fmt(tx)}/s</span></div>
+      <div class="row2"><span>disk r</span><span class="v">${fmb(s.disk?.r_mbs)}M/s</span></div>
+      <div class="row2"><span>disk w</span><span class="v">${fmb(s.disk?.w_mbs)}M/s</span></div>
       ${this.spark(this.hist.rx, Math.max(100, ...this.hist.rx), 'var(--accent)')}</div>`);
     const oc = (s.ollama || []).map(m =>
       `<span class="oc">${esc(m.name.split(':')[0])} · ${m.vram_gb}G</span>`).join('') || '<span class="muted">idle</span>';
-    h.push(`<div class="mon"><h5>ollama resident</h5><div>${oc}</div></div>`);
+    h.push(`<div class="mon grow"><h5>ollama resident</h5><div>${oc}</div></div>`);
     this.box.innerHTML = h.join('');
   }
 }
