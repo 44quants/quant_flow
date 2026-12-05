@@ -84,5 +84,14 @@ Scheduler: `schedule: "<cron>"` in the spec; daemon thread fires runs
   reads `ollama ps` free-VRAM but cross-tool races are possible.
 - verify: `uv run qflow validate <yaml>` + a `hello` run; canvas changes:
   `node --check qflow/web/*.js`.
-- known-untested: agent nodes end-to-end (needs GPU), `POST /api/models/pull`,
-  scheduler firing, secrets store, real `defcon-fomo` run.
+- data flow rule: `/tmp` is tmpfs per node — nodes exchange data via
+  `$QFLOW_RUN_DIR` + `produces:` → `runs/<id>/artifacts/<node>/`, never
+  by sharing a workdir path.
+- verified e2e: parallel opencode agents (gemma4 ∥ qwen3.8, files written
+  via the write tool inside bwrap), secrets env injection + isolation,
+  scheduler cron firing, VRAM runtime gate (refuses oversubscription),
+  bash export incl. agent argv, UI drag/connect/save via selenium.
+- known-untested: `POST /api/models/pull`, real `defcon-fomo` run
+  (touches production bots — ask first), iPad touch on a real device,
+  small-model tool-call flakiness (llama3.1 serializes calls as text —
+  persona must name the `write` tool explicitly; see quant-lab history).
