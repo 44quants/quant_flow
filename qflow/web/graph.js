@@ -272,7 +272,7 @@ export class Graph {
     svg.addEventListener('contextmenu', e => e.preventDefault());
   }
   _down(ev) {
-    this.svg.setPointerCapture(ev.pointerId);
+    try { this.svg.setPointerCapture(ev.pointerId); } catch { /* non-real/pen pointer — proceed without capture */ }
     this._pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
     const t = ev.target;
     const sock = t.closest?.('.socket');

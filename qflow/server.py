@@ -73,11 +73,13 @@ class RunManager:
     def __init__(self, cfg: Config, db: DB, bus: Bus):
         self.cfg, self.db, self.bus = cfg, db, bus
         self.handles: dict[str, RunHandle] = {}
+        self._flow_of: dict[str, str] = {}  # run_id -> flow_id (for overlap checks)
 
     def launch(self, flow: spec.Flow) -> str:
         run_id = secrets.token_hex(6)
         handle = RunHandle(run_id)
         self.handles[run_id] = handle
+        self._flow_of[run_id] = flow.id
 
         def worker() -> None:
             try:
@@ -88,9 +90,13 @@ class RunManager:
                          run_id=run_id)
             finally:
                 self.handles.pop(run_id, None)
+                self._flow_of.pop(run_id, None)
 
         threading.Thread(target=worker, daemon=True).start()
         return run_id
+
+    def any_running(self, flow_id: str) -> bool:
+        return flow_id in self._flow_of.values()
 
     def stop(self, run_id: str) -> bool:
         h = self.handles.get(run_id)
@@ -121,7 +127,7 @@ def create_app(cfg: Config) -> FastAPI:
     db = DB(cfg.db_path)
     bus = Bus()
     mgr = RunManager(cfg, db, bus)
-    sched = Scheduler(cfg.flows_dir, mgr.launch, bus.publish)
+    sched = Scheduler(cfg.flows_dir, mgr.launch, bus.publish, mgr.any_running)
     state = {"scheduler": sched}
 
     @app.on_event("startup")

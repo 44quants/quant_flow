@@ -32,7 +32,8 @@ def available() -> bool:
 def _agent_rw_dirs() -> list[Path]:
     """opencode needs its own state dirs writable inside the sandbox."""
     home = Path.home()
-    return [home / ".local/share/opencode", home / ".config/opencode"]
+    return [home / ".local/share/opencode", home / ".config/opencode",
+            home / ".cache/opencode", home / ".local/state/opencode"]
 
 
 def build_tools_dir(tools: list[str]) -> Path | None:

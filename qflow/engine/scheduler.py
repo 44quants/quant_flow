@@ -25,15 +25,17 @@ def next_fire(schedule: str) -> str | None:
 
 class Scheduler:
     def __init__(self, flows_dir, launch: Callable[[object], None],
-                 emit: Callable[[dict], None], interval: float = 30.0):
+                 emit: Callable[[dict], None],
+                 is_running: Callable[[str], bool] | None = None,
+                 interval: float = 30.0):
         self.flows_dir = flows_dir
         self.launch = launch
         self.emit = emit
+        self.is_running = is_running or (lambda fid: False)
         self.interval = interval
         self._stop = threading.Event()
         self._last_fire: dict[str, datetime] = {}
         self._thread: threading.Thread | None = None
-        self.running_flows: set[str] = set()  # overlap=skip bookkeeping
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -59,21 +61,19 @@ class Scheduler:
             if not r.flow or not r.flow.schedule:
                 continue
             fl = r.flow
-            if fl.id in self.running_flows:
+            last = self._last_fire.get(fl.id)
+            if last is None:
+                self._last_fire[fl.id] = now  # arm baseline; fire next boundary
                 continue
-            last = self._last_fire.get(fl.id) or now
             try:
                 due = croniter(fl.schedule, last).get_next(datetime)
             except Exception:
                 continue
-            if due <= now:
-                self._last_fire[fl.id] = now
-                self.running_flows.add(fl.id)
+            if due <= now and not self.is_running(fl.id):
                 self.emit({"type": "schedule_fire", "flow": fl.id, "at": now.isoformat()})
-                try:
-                    self.launch(fl)
-                finally:
-                    self.running_flows.discard(fl.id)
+                self.launch(fl)
+            # advance baseline every tick — a skipped fire is skipped, not queued
+            self._last_fire[fl.id] = now
 
     def table(self) -> list[dict]:
         """[{flow, schedule, next_fire}] for the UI."""

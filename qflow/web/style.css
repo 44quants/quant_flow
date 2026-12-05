@@ -95,7 +95,8 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 .pal-item .sub { color: var(--dim); font-size: 10px; }
 .pal-item .gb { color: var(--cyan); float: right; font-size: 10px; }
 #canvas-wrap { position: relative; overflow: hidden; background: var(--bg); }
-#canvas { position: absolute; inset: 0; touch-action: none; }
+#canvas { position: absolute; inset: 0; width: 100%; height: 100%;
+  touch-action: none; display: block; }
 #props { background: var(--panel); border-left: 1px solid var(--line);
   padding: 14px; overflow-y: auto; font-size: 12px; }
 #props h4 { margin: 0 0 10px; font-size: 12px; }
