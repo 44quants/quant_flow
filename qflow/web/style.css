@@ -43,7 +43,7 @@ textarea { resize: vertical; }
 #brand { font-weight: 700; letter-spacing: -.5px; color: #fff;
   display: flex; align-items: center; gap: 9px; text-decoration: none; }
 #brand .b-flow { color: #f59e0b; }
-#brand .brand-logo { width: 26px; height: 26px; display: block; }
+#brand .brand-logo { width: 34px; height: 34px; display: block; }
 #nav { display: flex; gap: 4px; flex: 1; }
 #nav a { color: var(--dim); padding: 6px 12px; border-radius: 8px; }
 #nav a.active { color: var(--txt); background: var(--panel2); }
