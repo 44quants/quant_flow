@@ -255,7 +255,7 @@ a.fcard { text-decoration: none; color: inherit; }
 .edge.done { stroke: var(--green); }
 .edge.fail { stroke: var(--red); }
 @keyframes dash { to { stroke-dashoffset: -12; } }
-.edge-hit { fill: none; stroke: transparent; stroke-width: 18; }
+.edge-hit { fill: none; stroke: transparent; stroke-width: 18; cursor: pointer; }
 .node { cursor: grab; }
 #canvas.ro .node { cursor: pointer; }
 .node .body { fill: var(--node-script); stroke: var(--line); stroke-width: 1.5; rx: 10; }
