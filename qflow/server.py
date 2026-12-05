@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import secrets
 import threading
 from pathlib import Path
@@ -294,12 +295,30 @@ def create_app(cfg: Config) -> FastAPI:
              "quant": (m.get("details") or {}).get("quantization_level", "")}
             for m in ms]}
 
+    pulls: dict[str, dict] = {}
+    _pull_lock = threading.Lock()
+
+    @app.get("/api/models/pulls")
+    def model_pulls():
+        with _pull_lock:
+            return {"pulls": {k: dict(v) for k, v in pulls.items()}}
+
     @app.post("/api/models/pull")
     def model_pull(body: PullBody):
+        name = body.name.strip()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", name):
+            return JSONResponse({"error": "invalid model name"}, 400)
+        with _pull_lock:
+            if name in pulls and pulls[name].get("active"):
+                return {"ok": True, "pulling": name, "already": True}
+            pulls[name] = {"active": True, "status": "starting", "pct": 0.0}
+
         def worker() -> None:
             try:
                 with httpx.stream("POST", f"{cfg.ollama_url}/api/pull",
-                                  json={"name": body.name}, timeout=None) as r:
+                                  json={"name": name}, timeout=None) as r:
+                    if r.status_code != 200:
+                        raise RuntimeError(f"ollama: HTTP {r.status_code}")
                     for line in r.iter_lines():
                         if not line:
                             continue
@@ -307,15 +326,29 @@ def create_app(cfg: Config) -> FastAPI:
                             d = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        bus.publish({"type": "pull", "model": body.name,
-                                     "status": d.get("status", ""),
-                                     "completed": d.get("completed"),
-                                     "total": d.get("total")})
+                        status = d.get("status", "")
+                        tot, comp = d.get("total") or 0, d.get("completed") or 0
+                        pct = round(100 * comp / tot, 1) if tot else 0.0
+                        with _pull_lock:
+                            pulls[name].update(status=status, pct=pct)
+                        bus.publish({"type": "pull", "model": name,
+                                     "status": status, "pct": pct})
+                        if "error" in d:
+                            raise RuntimeError(str(d["error"]))
+                        if status == "success":
+                            break
             except Exception as e:
-                bus.publish({"type": "pull", "model": body.name,
+                with _pull_lock:
+                    pulls[name].update(status=f"error: {e}", active=False)
+                bus.publish({"type": "pull", "model": name,
                              "status": f"error: {e}"})
+                return
+            with _pull_lock:
+                pulls[name].update(status="success", pct=100.0, active=False)
+            bus.publish({"type": "pull", "model": name,
+                         "status": "success", "pct": 100.0})
         threading.Thread(target=worker, daemon=True).start()
-        return {"ok": True}
+        return {"ok": True, "pulling": name}
 
     @app.get("/api/vram")
     def vram_state() -> dict:

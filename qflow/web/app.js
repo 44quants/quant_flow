@@ -186,6 +186,8 @@ async function viewEditor(fid) {
   g.fitView();
   paintFlowProps(flow);
   paintPalette();
+  paletteRepaint = paintPalette;
+  pollPulls();  // pick up pulls already in flight
 
   let uid = 0;
   function paintPalette() {
@@ -198,6 +200,20 @@ async function viewEditor(fid) {
       it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb}G</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
       pm.appendChild(it);
     }
+    pm.insertAdjacentHTML('beforeend', `
+      <div id="pull-box">
+        <input id="pull-name" placeholder="pull quant, e.g. qwen3.5:4b">
+        <button id="pull-btn">pull</button>
+      </div>
+      <div id="pulls"></div>`);
+    $('#pull-btn').onclick = async () => {
+      const name = $('#pull-name').value.trim();
+      if (!name) return;
+      const r = await api.post('/api/models/pull', { name });
+      if (r.data.error) { showPullErr(name, r.data.error); return; }
+      $('#pull-name').value = '';
+      pollPulls();
+    };
     document.querySelectorAll('.pal-item').forEach(item => {
       item.addEventListener('pointerdown', ev => {
         ev.preventDefault();
@@ -349,7 +365,56 @@ async function viewEditor(fid) {
     }
   };
   document.addEventListener('keydown', onKey);
-  return () => document.removeEventListener('keydown', onKey);
+  return () => {
+    document.removeEventListener('keydown', onKey);
+    paletteRepaint = null;
+    if (pullTimer) { clearTimeout(pullTimer); pullTimer = null; }
+  };
+}
+
+// ---------------------------------------------------------------- model pulls
+let pullTimer = null;
+let paletteRepaint = null;  // set by viewEditor
+const seenPullDone = new Set();
+
+function showPullErr(name, msg) {
+  const box = $('#pulls');
+  if (box) box.insertAdjacentHTML('beforeend',
+    `<div class="pull-item err"><span>✕ ${esc(name)}</span><div class="sub">${esc(msg)}</div></div>`);
+}
+
+function renderPulls(pulls) {
+  return Object.entries(pulls).map(([name, p]) => {
+    const err = p.status?.startsWith('error');
+    const done = p.status === 'success';
+    return `<div class="pull-item${err ? ' err' : ''}${done ? ' done' : ''}">
+      <span>${done ? '✓' : err ? '✕' : '▾'} ${esc(name)}</span>
+      <span class="pct">${err ? 'error' : (p.pct ?? 0) + '%'}</span>
+      <div class="pull-bar"><i style="width:${p.pct ?? 0}%"></i></div>
+      <div class="sub">${esc(p.status || '')}</div>
+    </div>`;
+  }).join('');
+}
+
+async function pollPulls() {
+  if (pullTimer) clearTimeout(pullTimer);
+  const { pulls } = await api.get('/api/models/pulls');
+  const box = $('#pulls');
+  if (box) box.innerHTML = renderPulls(pulls);
+  const newSuccess = Object.entries(pulls)
+    .filter(([n, p]) => p.status === 'success' && !seenPullDone.has(n));
+  if (newSuccess.length) {
+    newSuccess.forEach(([n]) => seenPullDone.add(n));
+    models = (await api.get('/api/models')).models || models;
+    if (paletteRepaint) {
+      paletteRepaint();
+      const box2 = $('#pulls');
+      if (box2) box2.innerHTML = renderPulls(pulls);
+    }
+  }
+  const active = Object.values(pulls).some(p => p.active);
+  if (active && $('#pulls')) pullTimer = setTimeout(pollPulls, 1200);
+  else pullTimer = null;
 }
 
 // ---------------------------------------------------------------- router

@@ -109,6 +109,25 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 .chip.on { border-color: var(--accent); color: var(--accent); }
 #props .actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
 
+/* model pull box */
+#pull-box { display: flex; gap: 6px; margin-top: 12px; }
+#pull-box input { font-size: 11px; padding: 5px 8px; }
+#pull-box button { padding: 5px 10px; font-size: 11px; }
+.pull-item { border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px;
+  margin-top: 8px; font-size: 11px; }
+.pull-item .pct { float: right; color: var(--cyan); }
+.pull-item .sub { color: var(--dim); font-size: 10px; margin-top: 3px; }
+.pull-item .pull-bar { height: 4px; background: var(--bg2); border-radius: 2px;
+  overflow: hidden; margin-top: 5px; }
+.pull-item .pull-bar i { display: block; height: 100%; background: var(--cyan);
+  transition: width .4s ease; }
+.pull-item.done { border-color: var(--green); }
+.pull-item.done .pct { color: var(--green); }
+.pull-item.done .pull-bar i { background: var(--green); }
+.pull-item.err { border-color: var(--red); }
+.pull-item.err .pct { color: var(--red); }
+.pull-item.err .pull-bar i { background: var(--red); }
+
 /* toolbar over canvas */
 #toolbar { position: absolute; top: 10px; left: 12px; z-index: 20; display: flex;
   gap: 8px; align-items: center; }
