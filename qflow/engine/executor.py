@@ -1,9 +1,10 @@
 """Flow executor.
 
-Model: topological levels, each level's nodes run concurrently in threads.
-A fork with declared `branches:` expands into one thread per chain
-(chains run sequentially internally). Joins are barriers — nothing past a
-join starts until everything before it finished, by construction.
+Model: topological levels, each level's nodes run sequentially — parallel
+execution is currently disabled everywhere (`parallel: true` is ignored
+with a log note; fork `branches:` chains also run one at a time).
+Joins are barriers — nothing past a join starts until everything before
+it finished, by construction.
 
 Per node: subprocess (sandboxed via bubblewrap — see sandbox.py) in its
 workdir, output teed to runs/<id>/logs/<node>.log + the caller's emit, own
@@ -261,13 +262,12 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
 
 
 def _run_level(nids: list[str], ctx: _Ctx) -> None:
-    """Run one topo level — nodes concurrently; wait for all.
+    """Run one topo level — nodes sequentially (parallel execution disabled).
 
     A node failing with on_fail=stop aborts the run (in-flight siblings are
     reaped via the handle). on_fail=continue failures are absorbed.
     """
     results: dict[str, str] = {}
-    threads: list[threading.Thread] = []
 
     def worker(nid: str) -> None:
         node = ctx.flow.nodes[nid]
@@ -294,11 +294,7 @@ def _run_level(nids: list[str], ctx: _Ctx) -> None:
             ctx.emit({"type": "node_end", "node": nid, "status": "skipped"})
             results[nid] = "skipped"
             continue
-        t = threading.Thread(target=worker, args=(nid,), daemon=True)
-        threads.append(t)
-        t.start()
-    for t in threads:
-        t.join()
+        worker(nid)
 
     if ctx.handle.aborted:
         ctx.stop_reason = ctx.stop_reason or "aborted"
@@ -312,7 +308,7 @@ def _run_level(nids: list[str], ctx: _Ctx) -> None:
 
 
 def _run_fork(fork: Node, ctx: _Ctx) -> str:
-    """Declared-branch fork: one thread per chain, chains sequential inside.
+    """Declared-branch fork: chains run one at a time (parallel disabled).
     A chain aborts on a stop-failure; the fork fails if any chain aborted."""
     nid = fork.id
     ctx.mark(nid, status="running")
@@ -342,19 +338,14 @@ def _run_fork(fork: Node, ctx: _Ctx) -> str:
                 return
 
     if fork.parallel:
-        threads = [threading.Thread(target=branch_worker, args=(i, ch), daemon=True)
-                   for i, ch in enumerate(chains)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    else:
-        # sequential fork: chains run one at a time (e.g. serialized GPU),
-        # but a stop-failure still aborts only its own chain
-        for i, ch in enumerate(chains):
-            if ctx.handle.aborted:
-                break
-            branch_worker(i, ch)
+        ctx.emit({"type": "log", "node": nid,
+                  "line": "parallel execution is disabled — running chains sequentially"})
+    # sequential fork: chains run one at a time (serialized GPU),
+    # but a stop-failure still aborts only its own chain
+    for i, ch in enumerate(chains):
+        if ctx.handle.aborted:
+            break
+        branch_worker(i, ch)
 
     failed = any(chain_aborted.values())
     status = "failed" if failed and not ctx.handle.aborted else (

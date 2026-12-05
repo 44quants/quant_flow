@@ -106,28 +106,33 @@ export class Graph {
     };
   }
   autoLayout() {
-    // Kahn levels → columns; stable order by id
-    const ids = [...this.nodes.keys()];
-    const succ = {}, indeg = {};
-    ids.forEach(i => { succ[i] = []; indeg[i] = 0; });
-    this.edges.forEach(({ a, b }) => {
-      if (succ[a]) { succ[a].push(b); indeg[b] = (indeg[b] || 0) + 1; }
+    // Snake (boustrophedon): execution-order walk fills rows alternating
+    // direction — compact block that fills the canvas. A node is placed only
+    // after all its predecessors, preferring successors of the last-placed
+    // node so chains stay contiguous and joins land after their branches.
+    const succ = {};
+    for (const { a, b } of this.edges) (succ[a] = succ[a] || []).push(b);
+    const placed = new Set(), order = [];
+    const ready = () => [...this.nodes.keys()].filter(id => !placed.has(id) &&
+      !this.edges.some(e => e.b === id && !placed.has(e.a)));
+    while (order.length < this.nodes.size) {
+      const r = ready();
+      if (!r.length) { order.push(...[...this.nodes.keys()].filter(i => !placed.has(i))); break; }
+      const last = order[order.length - 1];
+      const pick = last && (succ[last] || []).find(m => r.includes(m)) || r[0];
+      placed.add(pick); order.push(pick);
+    }
+    // terminals read better at the tail of the snake
+    order.sort((a, b) => (this.nodes.get(a).kind === 'end') - (this.nodes.get(b).kind === 'end'));
+
+    const n = order.length, cols = Math.max(1, Math.ceil(Math.sqrt(n * 1.4)));
+    const CW = NODE_W + 80, CH = NODE_H + 70;
+    order.forEach((id, i) => {
+      const node = this.nodes.get(id);
+      const r = Math.floor(i / cols), c = i % cols;
+      node.x = 60 + (r % 2 ? cols - 1 - c : c) * CW + (NODE_W - node.w) / 2;
+      node.y = 60 + r * CH + (NODE_H - node.h) / 2;
     });
-    let ready = ids.filter(i => !indeg[i]);
-    const levelOf = {};
-    let lv = 0;
-    while (ready.length) {
-      const next = [];
-      for (const i of ready) { levelOf[i] = lv; for (const m of succ[i]) { if (--indeg[m] === 0) next.push(m); } }
-      ready = next; lv++;
-    }
-    const rows = {};
-    for (const n of this.nodes.values()) {
-      const l = levelOf[n.id] ?? 0;
-      const r = rows[l] = (rows[l] || 0) + 1;
-      n.x = 80 + l * 250;
-      n.y = 60 + (r - 1) * 110;
-    }
     this.fitView();
   }
   fitView() {

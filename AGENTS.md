@@ -50,10 +50,10 @@ Node kinds: `script` (shell `run:`), `agent` (headless
 declared `branches:` chains or edge fan-out), `start`/`end` virtual
 terminals. `x`/`y` = canvas positions, ignored by the engine.
 
-Parallelism is topological: the engine groups nodes into levels, runs each
-level's nodes on threads, barriers between levels. A `fork` with declared
-`branches:` runs each branch chain as a thread; a fork without `branches:`
-is a marker — its edge fan-out already parallelizes via levels.
+Execution is currently sequential: `parallel: true` on a fork is ignored
+(the run logs a note) and fork `branches:` chains run one at a time —
+everything serializes on the single GPU. A fork without `branches:` is a
+marker — its edge fan-out is ordered by the same topological walk.
 
 Data passes through the shared run workspace: nodes get `QFLOW_RUN_DIR`,
 `QFLOW_ARTIFACTS`, `QFLOW_NODE_ID` env vars; `produces:` files are collected

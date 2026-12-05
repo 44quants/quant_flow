@@ -355,13 +355,46 @@ class Monitor {
   }
 }
 
+function cronDesc(expr) {
+  const f = String(expr || '').trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const [m, h, dom, mon, dow] = f, pad = s => String(s).padStart(2, '0');
+  const days = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+  const fixed = s => /^\d+$/.test(s);
+  if (dom === '*' && mon === '*') {
+    if (fixed(m) && fixed(h)) {
+      if (dow === '*') return `daily at ${pad(h)}:${pad(m)}`;
+      if (fixed(dow)) return `every ${days[+dow % 7]} at ${pad(h)}:${pad(m)}`;
+    }
+    if (m === '*' && h === '*') return 'every minute';
+    const mm = m.match(/^\*\/(\d+)$/), hh = h.match(/^\*\/(\d+)$/);
+    if (mm && h === '*') return `every ${mm[1]} minutes`;
+    if (fixed(m) && hh) return `every ${hh[1]} hours at :${pad(m)}`;
+  }
+  return null;
+}
+function relTime(iso) {
+  const ms = new Date(iso) - Date.now();
+  if (!isFinite(ms)) return '';
+  if (ms < 0) return 'overdue';
+  const mn = Math.round(ms / 6e4), h = (mn / 60) | 0, d = (h / 24) | 0;
+  return d ? `in ${d}d ${h % 24}h` : h ? `in ${h}h ${mn % 60}m` : `in ${mn}m`;
+}
 async function viewSchedule() {
   setNav('schedule');
   const { schedules } = await api.get('/api/schedules');
   $('#page').innerHTML = `<div class="screen"><h1>Schedule</h1>
-    ${schedules.length ? `<table class="rtable sched-table"><tr><th>flow</th><th>cron</th><th>next fire</th></tr>
-      ${schedules.map(s => `<tr><td>${s.flow}</td><td class="cron">${s.schedule}</td><td>${(s.next_fire || '—').slice(0, 19).replace('T', ' ')}</td></tr>`).join('')}</table>`
-      : '<p class="muted">no scheduled flows — add <code>schedule: "0 7 * * *"</code> to a flow spec</p>'}</div>`;
+    ${schedules.length ? `<div class="cards">${schedules.map(s => `
+      <a class="fcard scard" href="#/flow/${esc(s.flow)}">
+        <h3>${esc(s.flow)}</h3>
+        <div class="scard-when">${esc(cronDesc(s.schedule) || 'custom schedule')}</div>
+        <div class="kinds"><span class="cron">${esc(s.schedule)}</span></div>
+        <div class="scard-next">${s.next_fire
+          ? `next fire <b>${esc(s.next_fire.slice(0, 19).replace('T', ' '))}</b> <span class="muted">· ${esc(relTime(s.next_fire))}</span>`
+          : '<span class="muted">no upcoming fire — check the cron expression</span>'}</div>
+      </a>`).join('')}</div>`
+      : `<div class="fcard scard-empty"><h3>nothing scheduled yet</h3>
+         <div class="meta">add a cron line to a flow spec, e.g. <code>schedule: "0 7 * * *"</code> for daily at 07:00 — the daemon picks it up on the next scheduler tick</div></div>`}</div>`;
 }
 
 // ---------------------------------------------------------------- editor

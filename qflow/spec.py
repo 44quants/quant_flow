@@ -59,7 +59,7 @@ class Node:
     on_fail: str = "stop"
     sandbox: dict[str, Any] = field(default_factory=dict)
     branches: list[list[str]] = field(default_factory=list)
-    parallel: bool = True  # fork-only: False runs branch chains one at a time
+    parallel: bool = False  # fork-only: reserved — execution is always sequential for now
     note: str = ""
     x: float | None = None
     y: float | None = None
@@ -295,7 +295,7 @@ def load(path: str | Path) -> SpecResult:
             if not node.workdir:
                 warnings.append(f"{nid}: no workdir — agent runs in CWD")
         elif kind == "fork":
-            par = rn.get("parallel", True)
+            par = rn.get("parallel", False)
             if not isinstance(par, bool):
                 _err(errors, nid, "'parallel' must be true or false")
             else:

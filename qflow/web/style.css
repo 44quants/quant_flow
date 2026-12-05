@@ -77,6 +77,14 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 .fcard .row { display: flex; gap: 8px; margin-top: 10px; }
 .fcard .sched { color: var(--violet); font-size: 11px; }
 .fcard .live-slot { min-height: 0; }
+.fcard .row button { background: transparent; color: var(--accent); border-color: var(--accent);
+  transition: transform .12s ease, box-shadow .12s ease; }
+.fcard .row button:hover { border-color: var(--accent); transform: translateY(-1px);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent); }
+.fcard .row button:active { transform: translateY(0) scale(.95); box-shadow: none; }
+.fcard .row button.danger { color: var(--red); border-color: var(--red); }
+.fcard .row button.danger:hover { border-color: var(--red);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--red) 45%, transparent); }
 .live-run { display: inline-flex; align-items: center; gap: 7px; margin-top: 8px;
   font-size: 11px; font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; color: var(--cyan);
   background: rgba(79, 214, 232, .08); border: 1px solid rgba(79, 214, 232, .35);
@@ -86,6 +94,17 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
   box-shadow: 0 0 6px var(--cyan); animation: lpulse 1.4s ease-in-out infinite; }
 @keyframes lpulse { 0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: .35; transform: scale(.7); } }
+
+/* schedule */
+a.fcard { text-decoration: none; color: inherit; }
+.scard { cursor: pointer; transition: border-color .12s, transform .12s, box-shadow .12s; }
+.scard:hover { border-color: var(--accent); transform: translateY(-2px);
+  box-shadow: 0 6px 18px #00000055; }
+.scard .scard-when { font-size: 17px; font-weight: 600; margin: 4px 0 10px; }
+.scard .cron { font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; letter-spacing: .04em; }
+.scard-next { font-size: 11px; color: var(--dim); margin-top: 12px; }
+.scard-next b { color: var(--txt); font-weight: 600; }
+.scard-empty { color: var(--dim); }
 
 /* runs */
 .rtable { width: 100%; border-collapse: collapse; }
