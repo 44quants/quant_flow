@@ -167,8 +167,33 @@ export class Graph {
   }
 
   // ---------------- geometry ----------------
+  // Each node's in/out sockets face the dominant flow direction through it:
+  // rightward rows get in-left/out-right (default), leftward rows flip.
+  // Vertical-dominant edges (row drops) abstain — they must not rotate a
+  // node's row orientation.
+  _layoutPorts() {
+    for (const n of this.nodes.values()) n._td = 0;
+    for (const e of this.edges) {
+      const a = this.nodes.get(e.a), b = this.nodes.get(e.b);
+      if (!a || !b || a === b) continue;
+      const dx = (b.x + b.w / 2) - (a.x + a.w / 2), dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+      if (Math.abs(dx) < Math.abs(dy) * 0.55) continue;
+      const s = Math.sign(dx);
+      // fork/join edges are region transitions: they must not set the chain
+      // node's direction, but they still orient the bar's own in/out side.
+      const FJ = k => k === 'fork' || k === 'join';
+      if (!FJ(b.kind)) a._td += s;
+      if (!FJ(a.kind)) b._td += s;
+    }
+    for (const n of this.nodes.values()) {
+      const fwd = n._td >= 0;   // tie/absent → rightward (matches legacy layout)
+      n.outSide = fwd ? 'right' : 'left';
+      n.inSide = fwd ? 'left' : 'right';
+    }
+  }
   socketPos(n, which) {
-    return which === 'in'
+    const side = which === 'in' ? (n.inSide || 'left') : (n.outSide || 'right');
+    return side === 'left'
       ? { x: n.x, y: n.y + n.h / 2 }
       : { x: n.x + n.w, y: n.y + n.h / 2 };
   }
@@ -204,6 +229,7 @@ export class Graph {
   }
   render() {
     const NS = 'http://www.w3.org/2000/svg';
+    this._layoutPorts();
     const { tx, ty, s } = this.view;
     this._vp.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
     this._bg.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
@@ -260,22 +286,18 @@ export class Graph {
           <text class="title" x="10" y="32">${esc(title)}</text>
           <text class="sub" x="10" y="48">${esc(sub)}</text>`;
       }
-      // sockets
+      // sockets — in/out sit on the node's flow-facing sides (_layoutPorts)
       if (n.kind !== 'start') {
         const c = document.createElementNS(NS, 'circle');
-        c.setAttribute('class', 'socket in'); c.setAttribute('cx', 0); c.setAttribute('cy', n.h / 2);
+        c.setAttribute('class', 'socket in');
+        c.setAttribute('cx', n.inSide === 'right' ? n.w : 0); c.setAttribute('cy', n.h / 2);
         c.dataset.node = n.id; c.dataset.which = 'in';
         g.appendChild(c);
       }
-      if (n.kind !== 'end' && n.kind !== 'join') {
+      if (n.kind !== 'end') {
         const c = document.createElementNS(NS, 'circle');
-        c.setAttribute('class', 'socket out'); c.setAttribute('cx', n.w); c.setAttribute('cy', n.h / 2);
-        c.dataset.node = n.id; c.dataset.which = 'out';
-        g.appendChild(c);
-      }
-      if (n.kind === 'join') {  // join also fans back out? no — terminal of region; allow out for chaining
-        const c = document.createElementNS(NS, 'circle');
-        c.setAttribute('class', 'socket out'); c.setAttribute('cx', n.w); c.setAttribute('cy', n.h / 2);
+        c.setAttribute('class', 'socket out');
+        c.setAttribute('cx', n.outSide === 'left' ? 0 : n.w); c.setAttribute('cy', n.h / 2);
         c.dataset.node = n.id; c.dataset.which = 'out';
         g.appendChild(c);
       }
@@ -285,8 +307,10 @@ export class Graph {
   }
   _edgePath(na, nb) {
     const p0 = this.socketPos(na, 'out'), p1 = this.socketPos(nb, 'in');
-    const dx = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
-    return `M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y}, ${p1.x - dx} ${p1.y}, ${p1.x} ${p1.y}`;
+    const d = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
+    const o = na.outSide === 'left' ? -1 : 1;    // control exits toward out-side
+    const i = nb.inSide === 'right' ? 1 : -1;    // control approaches in-side
+    return `M ${p0.x} ${p0.y} C ${p0.x + o * d} ${p0.y}, ${p1.x + i * d} ${p1.y}, ${p1.x} ${p1.y}`;
   }
   _drawMinimap() {
     const mm = document.getElementById('minimap');
@@ -412,8 +436,9 @@ export class Graph {
     } else if (this._mode === 'connect') {
       const n = this.nodes.get(this._from);
       const p0 = this.socketPos(n, 'out'), p1 = this._evPos(ev);
+      const o = n.outSide === 'left' ? -1 : 1;
       const dx = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
-      this._tempG.innerHTML = `<path class="temp-edge" d="M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y}, ${p1.x - dx} ${p1.y}, ${p1.x} ${p1.y}"/>`;
+      this._tempG.innerHTML = `<path class="temp-edge" d="M ${p0.x} ${p0.y} C ${p0.x + o * dx} ${p0.y}, ${p1.x - o * dx} ${p1.y}, ${p1.x} ${p1.y}"/>`;
     }
   }
   _up(ev) {
