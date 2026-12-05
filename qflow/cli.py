@@ -1,11 +1,11 @@
 """qflow — QuantFlow CLI.
 
-    qflow list                    flows (user store + builtin)
+    qflow list                    flows in the store
     qflow validate <id|file>      check a flow spec
-    qflow new <id>                scaffold a flow in the user store
+    qflow new <id>                scaffold a flow in the store
     qflow edit <id>               open a flow spec in $EDITOR
-    qflow install <file.yaml>     validate + install into the user store
-    qflow rm <id>                 delete a user flow (builtin flows are repo files)
+    qflow install <file.yaml>     validate + install into the store
+    qflow rm <id>                 delete a flow
     qflow run <id|file.yaml>      execute a flow in the foreground
     qflow runs                    recent run history
     qflow show <run_id>           run detail: per-node status + durations
@@ -31,7 +31,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import BUILTIN_FLOWS, CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
+from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
 from .db import DB
 from .engine.executor import run_flow
 
@@ -48,7 +48,7 @@ def _db() -> DB:
 
 
 def _resolve(ref: str) -> Path:
-    p = spec.find_flow(ref, FLOWS_DIR) or spec.find_flow(ref, BUILTIN_FLOWS)
+    p = spec.find_flow(ref, FLOWS_DIR)
     if not p:
         err_console.print(f"[red]flow '{ref}' not found[/] — give a path or an id from 'qflow list'")
         raise typer.Exit(2)
@@ -75,42 +75,26 @@ def validate(ref: str = typer.Argument(..., help="flow id or spec file path")):
     raise typer.Exit(1)
 
 
-def _all_flow_files() -> list[tuple[Path, bool]]:
-    """(path, builtin) for every flow — user store first, then builtin
-    (a user copy shadows a builtin of the same id, like the API)."""
-    out: list[tuple[Path, bool]] = []
-    user_ids: set[str] = set()
-    if FLOWS_DIR.is_dir():
-        for f in sorted(FLOWS_DIR.glob("*.y*ml")):
-            r = spec.load(f)
-            user_ids.add(r.flow.id if r.flow else f.stem)
-            out.append((f, False))
-    if BUILTIN_FLOWS.is_dir():
-        for f in sorted(BUILTIN_FLOWS.glob("*.y*ml")):
-            r = spec.load(f)
-            if r.flow and r.flow.id in user_ids:
-                continue
-            out.append((f, True))
-    return out
+def _all_flow_files() -> list[Path]:
+    """Every flow file in the store."""
+    return sorted(FLOWS_DIR.glob("*.y*ml")) if FLOWS_DIR.is_dir() else []
 
 
 @app.command("list")
 def list_flows():
-    """List flows — user store plus builtin (same set as the UI)."""
+    """List flows in the store (same set as the UI)."""
     files = _all_flow_files()
     if not files:
-        console.print(f"[dim]no flows in {FLOWS_DIR} or {BUILTIN_FLOWS}[/]")
+        console.print(f"[dim]no flows in {FLOWS_DIR}[/]")
         return
-    t = Table("id", "name", "nodes", "schedule", "origin", "file", box=None)
-    for f, builtin in files:
+    t = Table("id", "name", "nodes", "schedule", "file", box=None)
+    for f in files:
         r = spec.load(f)
         if not r.flow:
-            t.add_row("—", "[red]invalid[/]", "—", "—",
-                      "builtin" if builtin else "user", f.name)
+            t.add_row("—", "[red]invalid[/]", "—", "—", f.name)
             continue
         fl = r.flow
-        t.add_row(fl.id, fl.name, str(len(fl.nodes)), fl.schedule or "—",
-                  "builtin" if builtin else "user", f.name)
+        t.add_row(fl.id, fl.name, str(len(fl.nodes)), fl.schedule or "—", f.name)
     console.print(t)
 
 
@@ -291,7 +275,7 @@ def schedules():
     from .engine.scheduler import next_fire
     t = Table("flow", "cron", "next fire", box=None)
     found = False
-    for f, _builtin in _all_flow_files():
+    for f in _all_flow_files():
         r = spec.load(f)
         if not r.flow or not r.flow.schedule:
             continue
@@ -369,7 +353,7 @@ def new(fid: str = typer.Argument(..., help="flow id (slug)")):
     """Scaffold a minimal flow in the user store."""
     FLOWS_DIR.mkdir(parents=True, exist_ok=True)
     p = FLOWS_DIR / f"{fid}.yaml"
-    if p.exists() or spec.find_flow(fid, BUILTIN_FLOWS):
+    if p.exists() or spec.find_flow(fid, FLOWS_DIR):
         err_console.print(f"[red]flow '{fid}' already exists[/]")
         raise typer.Exit(2)
     p.write_text(f'id: {fid}\nname: {fid}\nnodes:\n'
@@ -380,7 +364,7 @@ def new(fid: str = typer.Argument(..., help="flow id (slug)")):
 
 @app.command()
 def edit(ref: str = typer.Argument(..., help="flow id")):
-    """Open a flow spec in $EDITOR (user or builtin file)."""
+    """Open a flow spec in $EDITOR."""
     p = _resolve(ref)
     editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vi"
     raise typer.Exit(subprocess.call([editor, str(p)]))
@@ -406,13 +390,11 @@ def install(file: Path = typer.Argument(..., help="flow yaml to install")):
 
 
 @app.command("rm")
-def remove_flow(ref: str = typer.Argument(..., help="user flow id to delete")):
-    """Delete a flow from the user store (builtin flows are repo files)."""
+def remove_flow(ref: str = typer.Argument(..., help="flow id to delete")):
+    """Delete a flow from the store."""
     p = spec.find_flow(ref, FLOWS_DIR)
     if not p:
-        where = "a builtin flow — remove its file from the repo instead" \
-            if spec.find_flow(ref, BUILTIN_FLOWS) else "see 'qflow list'"
-        err_console.print(f"[red]flow '{ref}' not in the user store[/] — {where}")
+        err_console.print(f"[red]flow '{ref}' not found[/] — see 'qflow list'")
         raise typer.Exit(2)
     p.unlink()
     console.print(f"[green]✓[/] deleted {p.name}")

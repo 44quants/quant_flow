@@ -10,8 +10,6 @@ FLOWS_DIR = DATA_DIR / "flows"
 RUNS_DIR = DATA_DIR / "runs"
 CONF_DIR = Path("~/.config/quantflow").expanduser()
 DB_PATH = DATA_DIR / "qflow.db"
-BUILTIN_FLOWS = Path(__file__).resolve().parent.parent / "flows"
-
 
 @dataclass
 class Config:

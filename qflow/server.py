@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, spec
-from .config import BUILTIN_FLOWS, Config
+from .config import Config
 from .db import DB
 from .engine.executor import RunHandle, run_flow
 from .engine import vram
@@ -113,13 +113,13 @@ class RunManager:
         return list(self.handles)
 
 
-def _flow_summary(path: Path, builtin: bool) -> dict[str, Any]:
+def _flow_summary(path: Path) -> dict[str, Any]:
     r = spec.load(path)
     if not r.flow:
-        return {"file": path.name, "builtin": builtin, "errors": r.errors}
+        return {"file": path.name, "errors": r.errors}
     f = r.flow
     return {
-        "id": f.id, "name": f.name, "file": path.name, "builtin": builtin,
+        "id": f.id, "name": f.name, "file": path.name,
         "n_nodes": len(f.nodes), "schedule": f.schedule or None,
         "vram_gb": f.vram_gb, "errors": r.errors, "warnings": r.warnings,
         "kinds": sorted({n.kind for n in f.nodes.values()}),
@@ -150,23 +150,12 @@ def create_app(cfg: Config) -> FastAPI:
     # ------------------------------------------------------------ flows
 
     def _all_flows() -> list[dict]:
-        out: list[dict] = []
-        user_ids: set[str] = set()
-        if cfg.flows_dir.is_dir():
-            for f in sorted(cfg.flows_dir.glob("*.y*ml")):
-                s = _flow_summary(f, False)
-                user_ids.add(s.get("id", ""))
-                out.append(s)
-        if BUILTIN_FLOWS.is_dir():
-            for f in sorted(BUILTIN_FLOWS.glob("*.y*ml")):
-                s = _flow_summary(f, True)
-                if s.get("id") in user_ids:
-                    continue  # user copy shadows the builtin — show once
-                out.append(s)
-        return out
+        return [_flow_summary(f)
+                for f in sorted(cfg.flows_dir.glob("*.y*ml"))] \
+            if cfg.flows_dir.is_dir() else []
 
     def _find_flow(fid: str) -> Path | None:
-        return spec.find_flow(fid, cfg.flows_dir) or spec.find_flow(fid, BUILTIN_FLOWS)
+        return spec.find_flow(fid, cfg.flows_dir)
 
     @app.get("/api/flows")
     def flows() -> dict:
@@ -222,7 +211,7 @@ def create_app(cfg: Config) -> FastAPI:
             if r.flow and r.flow.id == fid:
                 f.unlink()
                 return {"ok": True}
-        return JSONResponse({"error": "flow not found (or builtin)"}, 404)
+        return JSONResponse({"error": "flow not found"}, 404)
 
     @app.post("/api/flows/validate")
     def flow_validate(body: FlowBody):

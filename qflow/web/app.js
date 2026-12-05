@@ -52,7 +52,7 @@ async function viewFlows() {
     const c = el('div', 'fcard');
     c.dataset.flow = f.id;
     c.innerHTML = `<h3>${esc(f.name || f.id)}</h3>
-      <div class="meta">${f.id} · ${f.n_nodes ?? '?'} nodes ${f.builtin ? '· builtin' : ''}</div>
+      <div class="meta">${f.id} · ${f.n_nodes ?? '?'} nodes</div>
       <div class="kinds">${(f.kinds || []).map(k => `<span>${k}</span>`).join('')}</div>
       ${f.schedule ? `<div class="sched">⏱ ${f.schedule}</div>` : ''}
       ${f.errors?.length ? `<div class="err">${f.errors.length} error(s)</div>` : ''}
@@ -60,7 +60,7 @@ async function viewFlows() {
       <div class="row">
         <button data-act="edit">open</button>
         ${f.errors?.length ? '' : '<button data-act="run">▶ run</button>'}
-        ${f.builtin ? '' : '<button class="danger" data-act="del">delete</button>'}
+        <button class="danger" data-act="del">delete</button>
       </div>`;
     c.onclick = async ev => {
       const act = ev.target.dataset?.act;

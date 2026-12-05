@@ -13,9 +13,9 @@ dependency-free vanilla JS + SVG canvas. Command: `qflow`. Daemon port: 8400.
 
 - **Server**: `uv run qflow serve` → `http://127.0.0.1:8400` (UI + API).
 - **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
-- **Flows**: YAML in `flows/` (builtin, read-only via API) and
-  `~/.local/share/quantflow/flows/` (user). `PUT /api/flows/<id>` accepts
-  `{yaml}` or `{flow: <spec object>}` — the canvas posts the latter.
+- **Flows**: YAML in `~/.local/share/quantflow/flows/` — the single store,
+  generic per install. `PUT /api/flows/<id>` accepts `{yaml}` or
+  `{flow: <spec object>}` — the canvas posts the latter.
 - **Runs**: SQLite `~/.local/share/quantflow/qflow.db`; workspaces at
   `runs/<id>/{logs,artifacts,status.json}`; SSE stream `GET /api/events`.
 
@@ -23,9 +23,9 @@ dependency-free vanilla JS + SVG canvas. Command: `qflow`. Daemon port: 8400.
 
 ```bash
 uv run qflow doctor                  # deps: bwrap, opencode, ollama, nvidia-smi
-uv run qflow list                    # user + builtin flows (same set as UI)
+uv run qflow list                    # flows in the store (same set as UI)
 uv run qflow validate <id|file>      # accepts flow ids too
-uv run qflow new / edit / install / rm  # flow write ops on the user store
+uv run qflow new / edit / install / rm  # flow write ops on the store
 uv run qflow run <id|file> -v        # foreground, streams node logs
 uv run qflow runs ; qflow show <id>  # history + per-node status/durations
 uv run qflow logs <run> <node> -n 50 # past-run node logs (ANSI-stripped)
@@ -41,7 +41,7 @@ scheduler, kill-switch don't apply). Prefer the daemon for real work.
 ## API essentials
 
 ```bash
-curl :8400/api/flows                      # list (builtin + user)
+curl :8400/api/flows                      # list (all flows in the store)
 curl -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
 curl -X POST :8400/api/flows/<id>/run     # → {"run_id": ...}
 curl :8400/api/runs | :8400/api/runs/<id> # status + per-node results
