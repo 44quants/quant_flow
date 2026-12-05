@@ -1,27 +1,22 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <!-- QuantFlow favicon — same mark, simplified for 16px: thicker ring,
-       two nodes, no fine graph lines. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
   <defs>
-    <linearGradient id="fCyan" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#41dcf4"/>
-      <stop offset="1" stop-color="#20c1db"/>
-    </linearGradient>
-    <linearGradient id="fViolet" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#7c5cf0"/>
-      <stop offset="1" stop-color="#8f63f5"/>
-    </linearGradient>
-    <linearGradient id="fTail" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#8b5cf6"/>
-      <stop offset="1" stop-color="#4f7df0"/>
+    <linearGradient id="qf-fav-grad" x1="3" y1="3" x2="29" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38F2FF" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C3AED" />
     </linearGradient>
   </defs>
-  <circle cx="25" cy="24" r="3.4" fill="#7de3f4"/>
-  <circle cx="37" cy="30" r="3" fill="#a78bfa"/>
-  <path d="M 11.7 24.6 A 21 21 0 0 1 50.2 19.5" fill="none"
-        stroke="url(#fCyan)" stroke-width="7.5" stroke-linecap="round"/>
-  <path d="M 50.2 40.5 A 21 21 0 0 1 12.3 37.2" fill="none"
-        stroke="url(#fViolet)" stroke-width="7.5" stroke-linecap="round"/>
-  <path d="M 31 36 L 47.5 52.5" stroke="url(#fTail)" stroke-width="8.5" stroke-linecap="round"/>
-  <path d="M 55.5 57.5 L 44.5 54 L 51.5 47 Z" fill="url(#fTail)"/>
+
+  
+  <path d="M 5.6 24.4 A 13 13 0 0 1 24.4 5.6 L 21.3 8.7 A 8.6 8.6 0 0 0 8.7 21.3 Z" fill="url(#qf-fav-grad)" />
+  <path d="M 26.2 7.8 A 13 13 0 0 1 26.2 23.2 L 22.6 20.6 A 8.6 8.6 0 0 0 22.6 10.4 Z" fill="url(#qf-fav-grad)" />
+  <path d="M 23.2 26.2 A 13 13 0 0 1 7.8 26.2 L 10.4 22.6 A 8.6 8.6 0 0 0 20.6 22.6 Z" fill="url(#qf-fav-grad)" />
+
+  
+  <polygon points="17.2,18.8 18.8,17.2 26.6,25.0 28.2,23.4 29.5,29.5 23.4,28.2 25.0,26.6" fill="url(#qf-fav-grad)" />
+
+  
+  <circle cx="11.2" cy="13.5" r="1.7" fill="#38F2FF" />
+  <circle cx="18.5" cy="11.5" r="1.6" fill="#818CF8" />
+  <circle cx="11.8" cy="19.5" r="1.6" fill="#38BDF8" />
 </svg>

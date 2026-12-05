@@ -1,39 +1,40 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <!-- QuantFlow mark — "Q" from a broken ring + flow-arrow tail.
-       Cyan arc (top-left) / violet arc (bottom) + inner node graph. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" fill="none">
   <defs>
-    <linearGradient id="qfCyan" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#41dcf4"/>
-      <stop offset="1" stop-color="#20c1db"/>
+    <linearGradient id="qf-icon-ring" x1="14" y1="14" x2="86" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38F2FF" />
+      <stop offset="50%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C3AED" />
     </linearGradient>
-    <linearGradient id="qfViolet" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#7c5cf0"/>
-      <stop offset="1" stop-color="#8f63f5"/>
+    <linearGradient id="qf-icon-arrow" x1="54" y1="54" x2="88" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#6366F1" />
     </linearGradient>
-    <linearGradient id="qfTail" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#8b5cf6"/>
-      <stop offset="1" stop-color="#4f7df0"/>
-    </linearGradient>
+    <filter id="qf-icon-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="2.2" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
   </defs>
-  <!-- inner node graph -->
-  <g stroke="#9fd8ea" stroke-width="1.4" opacity=".85">
-    <line x1="23" y1="33.5" x2="24" y2="22"/>
-    <line x1="23" y1="33.5" x2="34" y2="32"/>
-    <line x1="24" y1="22" x2="34" y2="32"/>
-    <line x1="24" y1="22" x2="38.5" y2="24.5"/>
-    <line x1="38.5" y1="24.5" x2="34" y2="32"/>
+
+  <g filter="url(#qf-icon-glow)">
+    <path d="M 19.76 73.43 A 38 38 0 0 1 73.43 19.76 L 66.07 27.94 A 27 27 0 0 0 27.94 66.07 Z" fill="url(#qf-icon-ring)" />
+    <path d="M 78.74 25.66 A 38 38 0 0 1 78.74 70.34 L 69.84 63.87 A 27 27 0 0 0 69.84 32.13 Z" fill="url(#qf-icon-ring)" />
+    <path d="M 70.34 78.74 A 38 38 0 0 1 25.66 78.74 L 32.13 69.84 A 27 27 0 0 0 63.87 69.84 Z" fill="url(#qf-icon-ring)" />
+    <polygon points="54.65,58.33 58.33,54.65 81.66,77.98 84.91,74.73 87.60,87.60 74.73,84.91 77.98,81.66" fill="url(#qf-icon-arrow)" />
+
+    <g stroke="url(#qf-icon-ring)" stroke-width="0.9" opacity="0.55">
+      <line x1="35" y1="43" x2="57" y2="36" />
+      <line x1="35" y1="43" x2="36" y2="59" />
+      <line x1="35" y1="43" x2="54" y2="51" />
+      <line x1="57" y1="36" x2="54" y2="51" />
+      <line x1="36" y1="59" x2="54" y2="51" />
+    </g>
+
+    <circle cx="35" cy="43" r="3.4" fill="#38F2FF" />
+    <circle cx="57" cy="36" r="3.0" fill="#818CF8" />
+    <circle cx="36" cy="59" r="3.0" fill="#38BDF8" />
+    <circle cx="54" cy="51" r="2.6" fill="#60A5FA" />
   </g>
-  <circle cx="24" cy="22" r="2.2" fill="#7de3f4"/>
-  <circle cx="38.5" cy="24.5" r="2" fill="#a78bfa"/>
-  <circle cx="34" cy="32" r="2" fill="#a78bfa"/>
-  <circle cx="23" cy="33.5" r="2.4" fill="#7de3f4"/>
-  <!-- ring: cyan top-left arc + violet bottom arc, gaps at right and lower-left -->
-  <path d="M 11.7 24.6 A 21 21 0 0 1 50.2 19.5" fill="none"
-        stroke="url(#qfCyan)" stroke-width="6" stroke-linecap="round"/>
-  <path d="M 50.2 40.5 A 21 21 0 0 1 12.3 37.2" fill="none"
-        stroke="url(#qfViolet)" stroke-width="6" stroke-linecap="round"/>
-  <!-- flow-arrow tail -->
-  <path d="M 31 36 L 47.5 52.5" stroke="url(#qfTail)" stroke-width="7" stroke-linecap="round"/>
-  <path d="M 55 57 L 45 54 L 52 47 Z" fill="url(#qfTail)"/>
 </svg>
