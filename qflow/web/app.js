@@ -44,6 +44,16 @@ function askConfirm({ title, msg, ok = 'confirm' }) {
   });
 }
 
+// lightweight bash highlighter — escape first, then one-pass tokenize
+const BASH_TOK = /(#[^\n]*)|("(?:[^"\\\n]|\\[\s\S])*")|('[^'\n]*')|(\$\{[^}\n]*\}|\$\(|\$[A-Za-z_]\w*|\$[\d!@#?*\-])|\b(if|then|elif|else|fi|for|while|until|do|done|case|esac|in|function|select|time|coproc|echo|cd|exit|return|export|local|readonly|declare|typeset|set|unset|shift|trap|source|eval|exec|let|read|test|true|false|umask|alias|unalias)\b|(\b\d+(?:\.\d+)?\b)/g;
+const BASH_CLS = ['tk-cm', 'tk-st', 'tk-st', 'tk-vr', 'tk-kw', 'tk-nm'];
+function hlBash(src) {
+  return esc(src).replace(BASH_TOK, (m, ...g) => {
+    const i = g.findIndex(x => x != null && x === m);
+    return i >= 0 && i < 6 ? `<span class="${BASH_CLS[i]}">${m}</span>` : m;
+  });
+}
+
 function setNav(key, crumb) {
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
   const c = $('#crumb'); if (c) c.innerHTML = crumb ? `<i>›</i>${crumb}` : '';
@@ -469,9 +479,22 @@ async function viewEditor(fid) {
       </div>
       <div id="ed-main">
         <div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div>
-        <aside id="props"><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
+        <aside id="props"><div class="rsz" title="drag to resize"></div><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
       </div>
     </div>`;
+    const propsEl = $('#props'), prsz = $('#props .rsz');
+    if (localStorage['qf.propsW']) propsEl.style.width = localStorage['qf.propsW'];
+    prsz.onmousedown = e => {
+      e.preventDefault(); prsz.classList.add('on');
+      const mv = ev => propsEl.style.width =
+        Math.round(Math.min(innerWidth * .6, Math.max(200, innerWidth - ev.clientX))) + 'px';
+      document.addEventListener('mousemove', mv);
+      document.addEventListener('mouseup', () => {
+        prsz.classList.remove('on');
+        document.removeEventListener('mousemove', mv);
+        localStorage['qf.propsW'] = propsEl.style.width;
+      }, { once: true });
+    };
 
   const g = new Graph($('#canvas'), {
     onSelect: sel => paintProps(sel),
@@ -591,7 +614,7 @@ async function viewEditor(fid) {
         </select></div>
         <div class="field"><label>agent (persona)</label><input id="p-agent" value="${esc(p.agent || '')}"></div>
         <div class="field"><label>prompt</label><textarea id="p-prompt" rows="4">${esc(p.prompt || '')}</textarea></div>`
-      : `<div class="field"><label>run</label><textarea id="p-run" rows="4">${esc(p.run || '')}</textarea></div>`}
+      : `<div class="field"><label>run</label><div class="codeedit"><pre class="code-hl"><code id="p-run-hl"></code></pre><textarea id="p-run" rows="4" spellcheck="false">${esc(p.run || '')}</textarea></div></div>`}
       <div class="field"><label>workdir</label><input id="p-workdir" value="${esc(p.workdir || '')}"></div>
       <div class="field"><label>timeout (min, 0=none)</label><input id="p-timeout" type="number" step="0.5" min="0" value="${p.timeout_min ?? 0}"></div>
       <div class="field"><label>on_fail</label><select id="p-onfail">
@@ -630,6 +653,22 @@ async function viewEditor(fid) {
       g.render(); g.onChange();
     };
     pb.querySelectorAll('input,select,textarea').forEach(i => i.onchange = apply);
+    const runTa = $('#p-run'), runHl = $('#p-run-hl');
+    if (runTa && runHl) {
+      const pre = runHl.parentElement;
+      const paintHl = () => { runHl.innerHTML = hlBash(runTa.value) + '\n';
+        pre.scrollTop = runTa.scrollTop; pre.scrollLeft = runTa.scrollLeft; };
+      runTa.addEventListener('input', paintHl);
+      runTa.addEventListener('scroll', () => {
+        pre.scrollTop = runTa.scrollTop; pre.scrollLeft = runTa.scrollLeft; });
+      runTa.addEventListener('keydown', e => {   // tab indents instead of jumping focus
+        if (e.key !== 'Tab') return;
+        e.preventDefault();
+        runTa.setRangeText('\t', runTa.selectionStart, runTa.selectionEnd, 'end');
+        runTa.dispatchEvent(new Event('input'));
+      });
+      paintHl();
+    }
     pb.querySelectorAll('.chip').forEach(c => c.onclick = () => {
       p.sandbox = p.sandbox || {};
       if (c.dataset.sb === 'net') { p.sandbox.net = p.sandbox.net === 'full' ? 'none' : 'full'; }
