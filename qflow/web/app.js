@@ -534,12 +534,16 @@ async function viewEditor(fid) {
       bindProps(n, ['id', 'note']);
       return;
     }
+    const curModel = p.model || '', stripped = curModel.replace(/^ollama\//, '');
+    const known = models.some(m => m.name === stripped) || !curModel;
     pb.innerHTML = `
       <div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
       ${n.kind === 'agent' ? `
         <div class="field"><label>model</label><select id="p-model">
-          ${models.map(m => `<option ${m.name === p.model ? 'selected' : ''}>${m.name}</option>`).join('')}
-          <option value="">— pick —</option></select></div>
+          <option value="">— agent default —</option>
+          ${curModel && !known ? `<option value="${esc(curModel)}" selected>${esc(curModel)} (saved)</option>` : ''}
+          ${models.map(m => `<option value="ollama/${m.name}" ${m.name === stripped ? 'selected' : ''}>ollama/${m.name}</option>`).join('')}
+        </select></div>
         <div class="field"><label>agent (persona)</label><input id="p-agent" value="${esc(p.agent || '')}"></div>
         <div class="field"><label>prompt</label><textarea id="p-prompt" rows="4">${esc(p.prompt || '')}</textarea></div>`
       : `<div class="field"><label>run</label><textarea id="p-run" rows="4">${esc(p.run || '')}</textarea></div>`}
@@ -561,7 +565,7 @@ async function viewEditor(fid) {
       const np = n.props;
       np.run = $('#p-run')?.value ?? np.run;
       if (n.kind === 'agent') {
-        np.model = $('#p-model')?.value || np.model;
+        np.model = $('#p-model')?.value ?? np.model;
         np.agent = $('#p-agent')?.value || '';
         np.prompt = $('#p-prompt')?.value || '';
       }
