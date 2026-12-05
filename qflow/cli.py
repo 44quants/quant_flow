@@ -1,13 +1,27 @@
 """qflow — QuantFlow CLI.
 
-    qflow validate <file.yaml>    check a flow spec
-    qflow list                    flows in the store
+    qflow list                    flows (user store + builtin)
+    qflow validate <id|file>      check a flow spec
+    qflow new <id>                scaffold a flow in the user store
+    qflow edit <id>               open a flow spec in $EDITOR
+    qflow install <file.yaml>     validate + install into the user store
+    qflow rm <id>                 delete a user flow (builtin flows are repo files)
     qflow run <id|file.yaml>      execute a flow in the foreground
     qflow runs                    recent run history
+    qflow show <run_id>           run detail: per-node status + durations
+    qflow logs <run_id> <node>    print a node's log
+    qflow stop <run_id>           abort a running run (daemon must be up)
+    qflow schedules               flows with a cron + next fire
+    qflow models                  models on the ollama host
+    qflow pull <model>            pull a model via ollama
+    qflow export <id|file>        compile a flow to standalone bash
     qflow doctor                  check system deps (bwrap, opencode, ollama, GPU)
 """
 from __future__ import annotations
 
+import json
+import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +31,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
+from .config import BUILTIN_FLOWS, CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
 from .db import DB
 from .engine.executor import run_flow
 
@@ -25,23 +39,31 @@ app = typer.Typer(help="QuantFlow — intelligence in small doses.", no_args_is_
 console = Console()
 err_console = Console(stderr=True)
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+
+
 def _db() -> DB:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     return DB(DB_PATH)
 
 
 def _resolve(ref: str) -> Path:
-    p = spec.find_flow(ref, FLOWS_DIR)
+    p = spec.find_flow(ref, FLOWS_DIR) or spec.find_flow(ref, BUILTIN_FLOWS)
     if not p:
         err_console.print(f"[red]flow '{ref}' not found[/] — give a path or an id from 'qflow list'")
         raise typer.Exit(2)
     return p
 
 
+def _status_color(status: str) -> str:
+    return {"completed": "green", "done": "green", "failed": "red",
+            "running": "cyan", "skipped": "dim", "aborted": "yellow"}.get(status, "")
+
+
 @app.command()
-def validate(file: Path = typer.Argument(..., help="flow spec file")):
+def validate(ref: str = typer.Argument(..., help="flow id or spec file path")):
     """Validate a flow YAML — schema, edges, lint warnings."""
-    r = spec.load(file)
+    r = spec.load(_resolve(ref))
     for w in r.warnings:
         err_console.print(f"[yellow]warn[/] {w}")
     for e in r.errors:
@@ -53,25 +75,42 @@ def validate(file: Path = typer.Argument(..., help="flow spec file")):
     raise typer.Exit(1)
 
 
+def _all_flow_files() -> list[tuple[Path, bool]]:
+    """(path, builtin) for every flow — user store first, then builtin
+    (a user copy shadows a builtin of the same id, like the API)."""
+    out: list[tuple[Path, bool]] = []
+    user_ids: set[str] = set()
+    if FLOWS_DIR.is_dir():
+        for f in sorted(FLOWS_DIR.glob("*.y*ml")):
+            r = spec.load(f)
+            user_ids.add(r.flow.id if r.flow else f.stem)
+            out.append((f, False))
+    if BUILTIN_FLOWS.is_dir():
+        for f in sorted(BUILTIN_FLOWS.glob("*.y*ml")):
+            r = spec.load(f)
+            if r.flow and r.flow.id in user_ids:
+                continue
+            out.append((f, True))
+    return out
+
+
 @app.command("list")
 def list_flows():
-    """List flows in ~/.local/share/quantflow/flows/."""
-    if not FLOWS_DIR.is_dir():
-        console.print(f"[dim]no flows dir yet ({FLOWS_DIR})[/]")
+    """List flows — user store plus builtin (same set as the UI)."""
+    files = _all_flow_files()
+    if not files:
+        console.print(f"[dim]no flows in {FLOWS_DIR} or {BUILTIN_FLOWS}[/]")
         return
-    t = Table("id", "name", "nodes", "schedule", "file", box=None)
-    found = False
-    for f in sorted(FLOWS_DIR.glob("*.y*ml")):
+    t = Table("id", "name", "nodes", "schedule", "origin", "file", box=None)
+    for f, builtin in files:
         r = spec.load(f)
         if not r.flow:
-            t.add_row("—", f"[red]invalid[/]", "—", "—", f.name)
+            t.add_row("—", "[red]invalid[/]", "—", "—",
+                      "builtin" if builtin else "user", f.name)
             continue
-        found = True
         fl = r.flow
-        t.add_row(fl.id, fl.name, str(len(fl.nodes)), fl.schedule or "—", f.name)
-    if not found and not list(FLOWS_DIR.glob("*.y*ml")):
-        console.print(f"[dim]no flows in {FLOWS_DIR}[/]")
-        return
+        t.add_row(fl.id, fl.name, str(len(fl.nodes)), fl.schedule or "—",
+                  "builtin" if builtin else "user", f.name)
     console.print(t)
 
 
@@ -133,6 +172,75 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
     console.print(t)
 
 
+def _dur(a: str | None, b: str | None) -> str:
+    """'34s' / '12.3m' between two ISO timestamps."""
+    if not a or not b:
+        return "—"
+    try:
+        from datetime import datetime
+        s = (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+    except ValueError:
+        return "—"
+    return f"{s / 60:.1f}m" if s >= 90 else f"{s:.0f}s"
+
+
+@app.command()
+def show(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)")):
+    """Run detail — status plus per-node results."""
+    db = _db()
+    run = db.get_run(run_id)
+    if not run:  # tolerate a unique prefix like the UI's short ids
+        cands = [r for r in db.list_runs(500) if r["id"].startswith(run_id)]
+        if len(cands) == 1:
+            run = db.get_run(cands[0]["id"])
+    if not run:
+        err_console.print(f"[red]run '{run_id}' not found[/] — see 'qflow runs'")
+        raise typer.Exit(2)
+    sc = _status_color(run["status"])
+    console.print(f"run [bold]{run['id']}[/] · {run['flow_id']} · [{sc}]{run['status']}[/]"
+                  f" · {run['created_at'][:19]} → {(run.get('finished_at') or '…')[:19]}"
+                  f" · {_dur(run['created_at'], run.get('finished_at'))}")
+    if run.get("error"):
+        err_console.print(f"  [red]{run['error']}[/]")
+    nodes = db.run_nodes(run["id"])
+    if not nodes:
+        console.print("[dim]no node results recorded[/]")
+        return
+    t = Table("node", "status", "duration", "exit", box=None)
+    for n in nodes:
+        st = n["status"]
+        t.add_row(n["node_id"], f"[{_status_color(st)}]{st}[/]",
+                  _dur(n.get("started_at"), n.get("finished_at")),
+                  "—" if n.get("exit_code") is None else str(n["exit_code"]))
+    console.print(t)
+
+
+@app.command()
+def logs(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"),
+         node: str = typer.Argument(..., help="node id — see 'qflow show'"),
+         tail: int = typer.Option(0, "-n", "--tail", help="last N lines only"),
+         raw: bool = typer.Option(False, "--raw", help="keep ANSI codes")):
+    """Print a node's log from a past or running run."""
+    runs_dir = load().runs_dir
+    d = runs_dir / run_id
+    if not d.is_dir():  # unique-prefix fallback
+        hits = [x for x in runs_dir.iterdir() if x.is_dir() and x.name.startswith(run_id)] \
+            if runs_dir.is_dir() else []
+        if len(hits) == 1:
+            d = hits[0]
+    p = d / "logs" / f"{node}.log"
+    if not p.exists():
+        err_console.print(f"[red]no log {run_id}/{node}[/]")
+        raise typer.Exit(2)
+    lines = p.read_text(errors="replace").splitlines()
+    if tail:
+        lines = lines[-tail:]
+    text = "\n".join(lines)
+    if not raw:
+        text = _ANSI.sub("", text)
+    print(text)
+
+
 @app.command()
 def serve(port: int = typer.Option(0, help="override config port (default 8400)")):
     """Run the daemon: engine + scheduler + REST + canvas UI."""
@@ -175,6 +283,139 @@ def stop(run_id: str = typer.Argument(..., help="run id to abort (daemon must be
     except Exception as e:
         err_console.print(f"[red]daemon unreachable[/] — {e}")
         raise typer.Exit(1)
+
+
+@app.command()
+def schedules():
+    """Flows with a cron schedule and their next fire."""
+    from .engine.scheduler import next_fire
+    t = Table("flow", "cron", "next fire", box=None)
+    found = False
+    for f, _builtin in _all_flow_files():
+        r = spec.load(f)
+        if not r.flow or not r.flow.schedule:
+            continue
+        found = True
+        nf = next_fire(r.flow.schedule)
+        t.add_row(r.flow.id, r.flow.schedule, (nf or "invalid cron")[:19].replace("T", " "))
+    if not found:
+        console.print('[dim]no scheduled flows — add a "schedule:" cron line to a spec[/]')
+        return
+    console.print(t)
+
+
+@app.command("models")
+def list_models():
+    """Models on the ollama host (same data as the UI's quants strip)."""
+    import httpx
+    cfg = load()
+    try:
+        r = httpx.get(f"{cfg.ollama_url}/api/tags", timeout=10)
+        r.raise_for_status()
+    except Exception as e:
+        err_console.print(f"[red]ollama unreachable[/] — {e}")
+        raise typer.Exit(1)
+    t = Table("model", "size", "footprint", "family", "params", "quant", box=None)
+    for m in r.json().get("models", []):
+        gb = m["size"] / 1024**3
+        det = m.get("details") or {}
+        t.add_row(m["name"], f"{gb:.1f}G", f"~{gb * cfg.vram_overhead:.1f}G",
+                  det.get("family", ""), det.get("parameter_size", ""),
+                  det.get("quantization_level", ""))
+    console.print(t)
+
+
+@app.command()
+def pull(name: str = typer.Argument(..., help="model name, e.g. qwen3.5:4b")):
+    """Pull a model via ollama (streams progress)."""
+    import httpx
+    cfg = load()
+    console.print(f"[cyan]pulling[/] {name} …")
+    try:
+        last = ""
+        with httpx.stream("POST", f"{cfg.ollama_url}/api/pull",
+                          json={"name": name}, timeout=None) as r:
+            if r.status_code != 200:
+                err_console.print(f"[red]ollama: HTTP {r.status_code}[/]")
+                raise typer.Exit(1)
+            for line in r.iter_lines():
+                if not line:
+                    continue
+                ev = json.loads(line)
+                if ev.get("error"):
+                    err_console.print(f"[red]{ev['error']}[/]")
+                    raise typer.Exit(1)
+                st = ev.get("status", "")
+                if st == last:
+                    if ev.get("total") and ev.get("completed"):
+                        pct = ev["completed"] / ev["total"] * 100
+                        print(f"\r  {st} {pct:5.1f}%", end="", flush=True)
+                    continue
+                if last:
+                    print()
+                last = st
+                print(f"  {st}", flush=True)
+        print()
+        console.print(f"[green]✓[/] {name} pulled")
+    except typer.Exit:
+        raise
+    except Exception as e:
+        err_console.print(f"[red]pull failed[/] — {e}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def new(fid: str = typer.Argument(..., help="flow id (slug)")):
+    """Scaffold a minimal flow in the user store."""
+    FLOWS_DIR.mkdir(parents=True, exist_ok=True)
+    p = FLOWS_DIR / f"{fid}.yaml"
+    if p.exists() or spec.find_flow(fid, BUILTIN_FLOWS):
+        err_console.print(f"[red]flow '{fid}' already exists[/]")
+        raise typer.Exit(2)
+    p.write_text(f'id: {fid}\nname: {fid}\nnodes:\n'
+                 '  - id: first-step\n    kind: script\n    run: "echo hello"\n'
+                 'edges: []\n')
+    console.print(f"[green]✓[/] created {p} — edit it, or 'qflow run {fid}'")
+
+
+@app.command()
+def edit(ref: str = typer.Argument(..., help="flow id")):
+    """Open a flow spec in $EDITOR (user or builtin file)."""
+    p = _resolve(ref)
+    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vi"
+    raise typer.Exit(subprocess.call([editor, str(p)]))
+
+
+@app.command()
+def install(file: Path = typer.Argument(..., help="flow yaml to install")):
+    """Validate + install a flow file into the user store."""
+    if not file.exists():
+        err_console.print(f"[red]no such file {file}[/]")
+        raise typer.Exit(2)
+    r = spec.load(file)
+    for e in r.errors:
+        err_console.print(f"[red]error[/] {e}")
+    if not r.ok or not r.flow:
+        raise typer.Exit(1)
+    for w in r.warnings:
+        err_console.print(f"[yellow]warn[/] {w}")
+    FLOWS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = FLOWS_DIR / f"{r.flow.id}.yaml"
+    shutil.copyfile(file, dest)
+    console.print(f"[green]✓[/] installed {r.flow.id} → {dest}")
+
+
+@app.command("rm")
+def remove_flow(ref: str = typer.Argument(..., help="user flow id to delete")):
+    """Delete a flow from the user store (builtin flows are repo files)."""
+    p = spec.find_flow(ref, FLOWS_DIR)
+    if not p:
+        where = "a builtin flow — remove its file from the repo instead" \
+            if spec.find_flow(ref, BUILTIN_FLOWS) else "see 'qflow list'"
+        err_console.print(f"[red]flow '{ref}' not in the user store[/] — {where}")
+        raise typer.Exit(2)
+    p.unlink()
+    console.print(f"[green]✓[/] deleted {p.name}")
 
 
 @app.command()

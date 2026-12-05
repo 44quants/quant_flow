@@ -23,12 +23,19 @@ dependency-free vanilla JS + SVG canvas. Command: `qflow`. Daemon port: 8400.
 
 ```bash
 uv run qflow doctor                  # deps: bwrap, opencode, ollama, nvidia-smi
-uv run qflow validate flows/hello.yaml
-uv run qflow run flows/hello.yaml -v # foreground, streams node logs
-uv run qflow list ; uv run qflow runs
-uv run qflow stop <run_id>           # kill-switch (process-group TERM→KILL)
+uv run qflow list                    # user + builtin flows (same set as UI)
+uv run qflow validate <id|file>      # accepts flow ids too
+uv run qflow new / edit / install / rm  # flow write ops on the user store
+uv run qflow run <id|file> -v        # foreground, streams node logs
+uv run qflow runs ; qflow show <id>  # history + per-node status/durations
+uv run qflow logs <run> <node> -n 50 # past-run node logs (ANSI-stripped)
+uv run qflow stop <run_id>           # kill-switch via daemon (process-group TERM→KILL)
+uv run qflow schedules ; qflow models ; qflow pull <model>
 uv run qflow export <id> -o f.sh     # standalone bash (parallel + bwrap inlined)
 uv run qflow serve                   # daemon: engine + scheduler + UI :8400
+
+NOTE: `qflow run` executes in-process — no daemon coordination (VRAM gate,
+scheduler, kill-switch don't apply). Prefer the daemon for real work.
 ```
 
 ## API essentials
