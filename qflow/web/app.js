@@ -251,7 +251,7 @@ class Monitor {
   constructor(box) {
     this.box = box;
     this.timer = null;
-    this.hist = { g0: [], g1: [], rx: [], tx: [] };
+    this.hist = { g0: [], g1: [], cpu: [], rx: [], tx: [] };
   }
   start() { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
   stop() { clearInterval(this.timer); this.timer = null; }
@@ -284,10 +284,12 @@ class Monitor {
         ${this.spark(this.hist[key], 100, 'var(--cyan)')}</div>`);
     }
     if (s.cpu_pct != null) {
+      this.hist.cpu.push(s.cpu_pct);
       h.push(`<div class="mon"><h5>cpu · ram</h5>
         <div class="big">${Math.round(s.cpu_pct)}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
         <div class="row2"><span>mem</span><span class="v">${(s.mem?.used_gb || 0).toFixed(1)}/${s.mem?.total_gb}G</span></div>
-        ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}</div>`);
+        ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}
+        ${this.spark(this.hist.cpu, 100, 'var(--cyan)')}</div>`);
     }
     const rx = s.net?.rx_kbs ?? 0, tx = s.net?.tx_kbs ?? 0;
     this.hist.rx.push(rx); this.hist.tx.push(tx);
