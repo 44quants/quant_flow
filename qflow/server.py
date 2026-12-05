@@ -13,6 +13,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -362,6 +363,46 @@ def create_app(cfg: Config) -> FastAPI:
                          "status": "success", "pct": 100.0})
         threading.Thread(target=worker, daemon=True).start()
         return {"ok": True, "pulling": name}
+
+    # ollama.com registry — scraped + cached, powers pull-box autocomplete
+    _reg_models: list[str] | None = None
+    _reg_models_at = 0.0
+    _reg_tags: dict[str, tuple[float, list[str]]] = {}
+    _reg_lock = threading.Lock()
+    REG_TTL = 3600.0
+
+    @app.get("/api/registry/models")
+    def registry_models() -> dict:
+        nonlocal _reg_models, _reg_models_at
+        with _reg_lock:
+            if _reg_models is None or time.time() - _reg_models_at > REG_TTL:
+                try:
+                    r = httpx.get("https://ollama.com/library", timeout=15)
+                    r.raise_for_status()
+                    _reg_models = sorted(set(re.findall(
+                        r'href="/library/([a-z0-9][a-z0-9._-]*)"', r.text)))
+                    _reg_models_at = time.time()
+                except Exception as e:
+                    if _reg_models is None:
+                        return JSONResponse({"error": f"registry unreachable: {e}"}, 502)
+        return {"models": _reg_models}
+
+    @app.get("/api/registry/tags/{model}")
+    def registry_tags(model: str) -> dict:
+        with _reg_lock:
+            hit = _reg_tags.get(model)
+            if hit and time.time() - hit[0] < REG_TTL:
+                return {"tags": hit[1]}
+        try:
+            r = httpx.get(f"https://ollama.com/library/{model}/tags", timeout=15)
+            r.raise_for_status()
+            tags = list(dict.fromkeys(re.findall(
+                rf'/library/{re.escape(model)}:([a-zA-Z0-9][a-zA-Z0-9._-]*)', r.text)))
+        except Exception as e:
+            return JSONResponse({"error": f"registry unreachable: {e}"}, 502)
+        with _reg_lock:
+            _reg_tags[model] = (time.time(), tags)
+        return {"tags": tags}
 
     @app.get("/api/sys")
     def sys_state():

@@ -462,10 +462,13 @@ async function viewEditor(fid) {
     }
     $('#pull-zone').innerHTML = `
       <div id="pull-box">
-        <input id="pull-name" placeholder="pull quant, e.g. qwen3.5:4b">
+        <span class="pprompt">⟩</span>
+        <input id="pull-name" placeholder="pull quant — try 'qwen3'" autocomplete="off" spellcheck="false">
         <button class="go" id="pull-btn">pull</button>
+        <div id="pull-suggest" hidden></div>
       </div>
       <div id="pulls"></div>`;
+    wirePullSuggest();
     $('#pull-btn').onclick = async () => {
       const name = $('#pull-name').value.trim();
       if (!name) return;
@@ -637,6 +640,93 @@ async function viewEditor(fid) {
 let pullTimer = null;
 let paletteRepaint = null;  // set by viewEditor
 const seenPullDone = new Set();
+
+// ollama.com registry autocomplete (proxied+cached by the daemon)
+let regModels = null;
+const regTagCache = {};
+
+function wirePullSuggest() {
+  const pin = $('#pull-name'), sug = $('#pull-suggest');
+  if (!pin || !sug) return;
+  let sugItems = [], sugIdx = -1, sugTimer = null;
+  const installed = n => models.some(m => m.name === n || m.name === n + ':latest');
+  const hideSug = () => { sug.hidden = true; sugIdx = -1; };
+  const paintSug = () => {
+    sug.querySelectorAll('.sug-row').forEach((r, i) => r.classList.toggle('sel', i === sugIdx));
+    sug.querySelector('.sug-row.sel')?.scrollIntoView({ block: 'nearest' });
+  };
+  const accept = i => {
+    if (i < 0 || i >= sugItems.length) return;
+    pin.value = sugItems[i].val;
+    hideSug();
+    pin.focus();
+    if (pin.value.endsWith(':')) refreshSug();
+  };
+  const showSug = items => {
+    sugItems = items; sugIdx = items.length ? 0 : -1;
+    sug.innerHTML = (items.length
+      ? items.map((it, i) => `<div class="sug-row${it.hint ? ' inst' : ''}" data-i="${i}">
+          <span class="sug-name">${esc(it.name)}</span><span class="sug-hint">${esc(it.hint)}</span></div>`).join('')
+      : '<div class="sug-row muted">no matches</div>')
+      + '<div class="sug-foot">ollama.com registry · ↓↑ move · enter pick+pull · tab pick · esc</div>';
+    sug.hidden = false;
+    paintSug();
+    sug.querySelectorAll('.sug-row[data-i]').forEach(r =>
+      r.onmousedown = ev => { ev.preventDefault(); accept(+r.dataset.i); });
+  };
+  const refreshSug = async () => {
+    const v = pin.value.trim();
+    if (!v) { hideSug(); return; }
+    if (!v.includes(':')) {
+      if (!regModels) {
+        showSug([{ name: 'loading registry…', val: v, hint: '' }]);
+        const r = await api.get('/api/registry/models');
+        regModels = r.models || [];
+      }
+      const pref = regModels.filter(m => m.startsWith(v));
+      const sub = regModels.filter(m => m.includes(v) && !m.startsWith(v));
+      showSug([...pref, ...sub].slice(0, 12).map(m =>
+        ({ name: m, val: m + ':', hint: installed(m) ? 'installed' : '' })));
+    } else {
+      const [m, t = ''] = v.split(':', 2);
+      if (!m) { hideSug(); return; }
+      clearTimeout(sugTimer);
+      sugTimer = setTimeout(async () => {
+        if (!regTagCache[m]) {
+          const r = await api.get(`/api/registry/tags/${encodeURIComponent(m)}`);
+          regTagCache[m] = r.tags || [];
+        }
+        const pref = regTagCache[m].filter(x => x.startsWith(t));
+        const sub = regTagCache[m].filter(x => x.includes(t) && !x.startsWith(t));
+        showSug([...pref, ...sub].slice(0, 15).map(x =>
+          ({ name: `${m}:${x}`, val: `${m}:${x}`, hint: installed(`${m}:${x}`) ? 'installed' : '' })));
+      }, 120);
+    }
+  };
+  pin.oninput = refreshSug;
+  pin.onfocus = () => { if (pin.value.trim()) refreshSug(); };
+  pin.onblur = () => setTimeout(hideSug, 150);
+  pin.onkeydown = ev => {
+    if (ev.key === 'Escape') { hideSug(); return; }
+    if (sug.hidden) {
+      if (ev.key === 'Enter') $('#pull-btn').click();
+      else if (ev.key === 'ArrowDown' && pin.value.trim()) refreshSug();
+      return;
+    }
+    if (ev.key === 'ArrowDown') { sugIdx = Math.min(sugIdx + 1, sugItems.length - 1); paintSug(); ev.preventDefault(); }
+    else if (ev.key === 'ArrowUp') { sugIdx = Math.max(sugIdx - 1, 0); paintSug(); ev.preventDefault(); }
+    else if (ev.key === 'Tab') {
+      if (sugIdx >= 0 && sugItems[sugIdx]) { ev.preventDefault(); accept(sugIdx); }
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (sugIdx >= 0 && sugItems[sugIdx]) {
+        const wasModelOnly = sugItems[sugIdx].val.endsWith(':');
+        accept(sugIdx);
+        if (!wasModelOnly) $('#pull-btn').click();
+      } else { hideSug(); $('#pull-btn').click(); }
+    }
+  };
+}
 
 function showPullErr(name, msg) {
   const box = $('#pulls');
