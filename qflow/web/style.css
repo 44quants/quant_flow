@@ -69,6 +69,16 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
   border-radius: 10px; padding: 1px 8px; font-size: 10px; margin-right: 4px; color: var(--dim); }
 .fcard .row { display: flex; gap: 8px; margin-top: 10px; }
 .fcard .sched { color: var(--violet); font-size: 11px; }
+.fcard .live-slot { min-height: 0; }
+.live-run { display: inline-flex; align-items: center; gap: 7px; margin-top: 8px;
+  font-size: 11px; font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; color: var(--cyan);
+  background: rgba(79, 214, 232, .08); border: 1px solid rgba(79, 214, 232, .35);
+  border-radius: 10px; padding: 3px 10px; }
+.live-run:hover { background: rgba(79, 214, 232, .16); }
+.live-run .pdot { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan);
+  box-shadow: 0 0 6px var(--cyan); animation: lpulse 1.4s ease-in-out infinite; }
+@keyframes lpulse { 0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.7); } }
 
 /* runs */
 .rtable { width: 100%; border-collapse: collapse; }

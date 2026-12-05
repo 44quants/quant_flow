@@ -49,11 +49,13 @@ async function viewFlows() {
   const cards = $('#cards');
   for (const f of flows) {
     const c = el('div', 'fcard');
+    c.dataset.flow = f.id;
     c.innerHTML = `<h3>${esc(f.name || f.id)}</h3>
       <div class="meta">${f.id} · ${f.n_nodes ?? '?'} nodes ${f.builtin ? '· builtin' : ''}</div>
       <div class="kinds">${(f.kinds || []).map(k => `<span>${k}</span>`).join('')}</div>
       ${f.schedule ? `<div class="sched">⏱ ${f.schedule}</div>` : ''}
       ${f.errors?.length ? `<div class="err">${f.errors.length} error(s)</div>` : ''}
+      <div class="live-slot"></div>
       <div class="row">
         <button data-act="edit">open</button>
         ${f.errors?.length ? '' : '<button class="primary" data-act="run">▶ run</button>'}
@@ -67,6 +69,19 @@ async function viewFlows() {
     };
     cards.appendChild(c);
   }
+  const paintLive = async () => {
+    let live = {};
+    try {
+      const { runs } = await api.get('/api/runs');
+      for (const r of runs || []) if (r.status === 'running') live[r.flow_id] = r.id;
+    } catch { return; }
+    for (const c of cards.children) {
+      const rid = live[c.dataset.flow], slot = c.querySelector('.live-slot');
+      if (!slot) continue;
+      slot.innerHTML = rid
+        ? `<a class="live-run" href="#/run/${rid}"><span class="pdot"></span>running · ${rid.slice(0, 8)}</a>` : '';
+    }
+  };
   $('#newflow').onclick = async () => {
     const id = prompt('flow id (slug):');
     if (!id) return;
@@ -75,6 +90,9 @@ async function viewFlows() {
     if (r.data.ok) location.hash = `#/flow/${id}`;
     else alert((r.data.errors || ['save failed']).join('\n'));
   };
+  paintLive();
+  const t = setInterval(paintLive, 4000);
+  return () => clearInterval(t);
 }
 
 async function viewRuns() {
