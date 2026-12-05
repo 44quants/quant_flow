@@ -170,6 +170,24 @@ def _err(errors: list[str], where: str, msg: str) -> None:
     errors.append(f"{where}: {msg}")
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+
+def _no_dup_keys(loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False):
+    mapping = {}
+    for k_node, v_node in node.value:
+        key = loader.construct_object(k_node, deep=True)
+        if key in mapping:
+            raise yaml.YAMLError(f"duplicate key '{key}' (line {k_node.start_mark.line + 1})")
+        mapping[key] = loader.construct_object(v_node, deep=deep)
+    return mapping
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dup_keys)
+
+
 def load(path: str | Path) -> SpecResult:
     """Parse + validate a flow YAML. Always returns a SpecResult."""
     p = Path(path)
@@ -178,7 +196,7 @@ def load(path: str | Path) -> SpecResult:
     if not p.exists():
         return SpecResult(None, [f"{p}: no such file"], [])
     try:
-        raw = yaml.safe_load(p.read_text())
+        raw = yaml.load(p.read_text(), Loader=_UniqueKeyLoader)
     except yaml.YAMLError as e:
         return SpecResult(None, [f"{p}: YAML error — {e}"], [])
     if not isinstance(raw, dict):
