@@ -325,6 +325,7 @@ export class Graph {
       this.render();
       return;
     }
+    ev.preventDefault();  // stop text selection during pan
     this._mode = 'pan';
     this._pan = { x: ev.clientX, y: ev.clientY, tx: this.view.tx, ty: this.view.ty };
     if (this.sel) { this.sel = null; this.onSelect(null); this.render(); }
