@@ -46,7 +46,9 @@ async function viewFlows() {
   const { flows } = await api.get('/api/flows');
   const page = $('#page');
   page.innerHTML = `<div class="screen"><h1>Flows</h1><div class="flow-cards" id="cards"></div>
-    <div style="margin-top:16px"><button class="primary" id="newflow">+ new flow</button></div></div>`;
+    <div class="btnrow"><button class="primary" id="newflow">+ new flow</button>
+      <button class="go" id="quants-toggle">Show Quants</button></div>
+    <div class="quants-strip" id="quants-strip" hidden></div></div>`;
   const cards = $('#cards');
   for (const f of flows) {
     const c = el('div', 'fcard');
@@ -58,9 +60,9 @@ async function viewFlows() {
       ${f.errors?.length ? `<div class="err">${f.errors.length} error(s)</div>` : ''}
       <div class="live-slot"></div>
       <div class="row">
-        <button data-act="edit">open</button>
-        ${f.errors?.length ? '' : '<button data-act="run">▶ run</button>'}
-        <button class="danger" data-act="del">delete</button>
+        <button class="go" data-act="edit">open</button>
+        ${f.errors?.length ? '' : '<button class="go" data-act="run">▶ run</button>'}
+        <button class="go danger" data-act="del">delete</button>
       </div>`;
     c.onclick = async ev => {
       const act = ev.target.dataset?.act;
@@ -82,6 +84,16 @@ async function viewFlows() {
       slot.innerHTML = rid
         ? `<a class="live-run" href="#/run/${rid}"><span class="pdot"></span>running · ${rid.slice(0, 8)}</a>` : '';
     }
+  };
+  const qs = $('#quants-strip'), qt = $('#quants-toggle');
+  qs.innerHTML = models.length
+    ? models.map(m => `<div class="qcard"><div class="qname">⟩ ${esc(m.name)}</div>
+        <div class="qmeta">${m.parameter_size || '?'} · ${m.quant || '?'} · ${m.footprint_gb} GB</div></div>`).join('')
+    : '<div class="muted">ollama unreachable</div>';
+  qt.onclick = () => {
+    const show = qs.hidden;
+    qs.hidden = !show;
+    qt.textContent = show ? 'Hide Quants' : 'Show Quants';
   };
   $('#newflow').onclick = async () => {
     const id = prompt('flow id (slug):');
@@ -411,7 +423,7 @@ async function viewEditor(fid) {
         <div id="flow-props"></div>
         <span class="fb-gap"></span>
         <button class="primary" id="save">save</button>
-        <button id="run">▶ run</button>
+        <button class="go" id="run">▶ run</button>
         <span class="status${d.errors?.length ? ' err' : ''}" id="vstatus">${d.errors?.length ? 'invalid' : 'unchanged'}</span>
       </div>
       <div id="blocksbar">

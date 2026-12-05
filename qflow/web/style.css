@@ -79,14 +79,20 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 .fcard .row { display: flex; gap: 8px; margin-top: 10px; }
 .fcard .sched { color: var(--violet); font-size: 11px; }
 .fcard .live-slot { min-height: 0; }
-.fcard .row button { background: transparent; color: var(--accent); border-color: var(--accent);
+button.go { background: transparent; color: var(--accent); border-color: var(--accent);
   transition: transform .12s ease, box-shadow .12s ease; }
-.fcard .row button:hover { border-color: var(--accent); transform: translateY(-1px);
+button.go:hover { border-color: var(--accent); transform: translateY(-1px);
   box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent); }
-.fcard .row button:active { transform: translateY(0) scale(.95); box-shadow: none; }
-.fcard .row button.danger { color: var(--red); border-color: var(--red); }
-.fcard .row button.danger:hover { border-color: var(--red);
+button.go:active { transform: translateY(0) scale(.95); box-shadow: none; }
+button.go.danger { color: var(--red); border-color: var(--red); }
+button.go.danger:hover { border-color: var(--red);
   box-shadow: 0 0 12px color-mix(in srgb, var(--red) 45%, transparent); }
+.quants-strip { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.qcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 14px; min-width: 210px; }
+.qcard .qname { font-weight: 600; font-size: 13px; color: var(--cyan); }
+.qcard .qmeta { color: var(--dim); font-size: 11px; margin-top: 3px; }
+.btnrow { display: flex; gap: 10px; margin-top: 16px; }
 .live-run { display: inline-flex; align-items: center; gap: 7px; margin-top: 8px;
   font-size: 11px; font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; color: var(--cyan);
   background: rgba(79, 214, 232, .08); border: 1px solid rgba(79, 214, 232, .35);
