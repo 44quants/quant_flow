@@ -17,19 +17,13 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
+from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
 from .db import DB
 from .engine.executor import run_flow
 
 app = typer.Typer(help="QuantFlow — intelligence in small doses.", no_args_is_help=True)
 console = Console()
 err_console = Console(stderr=True)
-
-DATA_DIR = Path("~/.local/share/quantflow").expanduser()
-FLOWS_DIR = DATA_DIR / "flows"
-RUNS_DIR = DATA_DIR / "runs"
-CONF_DIR = Path("~/.config/quantflow").expanduser()
-DB_PATH = DATA_DIR / "qflow.db"
-
 
 def _db() -> DB:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -137,6 +131,50 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
         t.add_row(r["id"], r["flow_id"], f"[{color}]{r['status']}[/]",
                   r["created_at"][:19], (r.get("finished_at") or "—")[:19])
     console.print(t)
+
+
+@app.command()
+def serve(port: int = typer.Option(0, help="override config port (default 8400)")):
+    """Run the daemon: engine + scheduler + REST + canvas UI."""
+    from .server import serve as _serve
+    cfg = load()
+    if port:
+        cfg.port = port
+    _serve(cfg)
+
+
+@app.command()
+def export(ref: str = typer.Argument(..., help="flow id or yaml path"),
+           out: Path = typer.Option(None, "-o", help="output file (default stdout)")):
+    """Compile a flow to a standalone bash script (best-effort parity)."""
+    from .engine.export import to_bash
+    path = _resolve(ref)
+    r = spec.load(path)
+    if not r.ok or not r.flow:
+        for e in r.errors:
+            err_console.print(f"[red]error[/] {e}")
+        raise typer.Exit(1)
+    code = to_bash(r.flow)
+    if out:
+        out.write_text(code)
+        out.chmod(0o755)
+        console.print(f"[green]✓[/] wrote {out}")
+    else:
+        print(code)
+
+
+@app.command()
+def stop(run_id: str = typer.Argument(..., help="run id to abort (daemon must be up)")):
+    """Kill-switch a running run via the daemon API."""
+    import httpx
+    cfg = load()
+    try:
+        r = httpx.post(f"http://127.0.0.1:{cfg.port}/api/runs/{run_id}/stop", timeout=5)
+        ok = r.json().get("ok")
+        console.print(f"[{'green' if ok else 'red'}]{'stopped' if ok else 'not running'}[/] {run_id}")
+    except Exception as e:
+        err_console.print(f"[red]daemon unreachable[/] — {e}")
+        raise typer.Exit(1)
 
 
 @app.command()

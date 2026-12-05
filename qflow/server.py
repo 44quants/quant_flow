@@ -1,0 +1,359 @@
+"""QuantFlow server — REST + SSE + static canvas UI.
+
+qflow serve → http://127.0.0.1:8400
+
+Endpoints cover: flows CRUD + validate + run, run history/logs/stop,
+SSE event stream, ollama models + pull, VRAM state, schedules, and a
+machine-readable /api/agent manifest (QuantSieve pattern).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import threading
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import __version__, spec
+from .config import BUILTIN_FLOWS, Config
+from .db import DB
+from .engine.executor import RunHandle, run_flow
+from .engine import vram
+from .engine.scheduler import Scheduler
+from .engine.sandbox import available as sandbox_available
+
+WEB = Path(__file__).parent / "web"
+
+
+class FlowBody(BaseModel):
+    yaml: str
+
+
+class PullBody(BaseModel):
+    name: str
+
+
+class Bus:
+    """SSE fan-out — executor threads publish, async subscribers consume."""
+
+    def __init__(self) -> None:
+        self._subs: list[asyncio.Queue] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def bind(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def publish(self, ev: dict) -> None:
+        if self._loop:
+            for q in list(self._subs):
+                self._loop.call_soon_threadsafe(q.put_nowait, ev)
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        self._subs.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        if q in self._subs:
+            self._subs.remove(q)
+
+
+class RunManager:
+    """Runs flow executions in daemon threads; tracks handles for stop."""
+
+    def __init__(self, cfg: Config, db: DB, bus: Bus):
+        self.cfg, self.db, self.bus = cfg, db, bus
+        self.handles: dict[str, RunHandle] = {}
+
+    def launch(self, flow: spec.Flow) -> str:
+        run_id = secrets.token_hex(6)
+        handle = RunHandle(run_id)
+        self.handles[run_id] = handle
+
+        def worker() -> None:
+            try:
+                run_flow(flow, self.db, self.cfg.runs_dir, self.cfg.conf_dir,
+                         emit=self.bus.publish, handle=handle,
+                         ollama_url=self.cfg.ollama_url,
+                         overhead=self.cfg.vram_overhead,
+                         run_id=run_id)
+            finally:
+                self.handles.pop(run_id, None)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return run_id
+
+    def stop(self, run_id: str) -> bool:
+        h = self.handles.get(run_id)
+        if not h:
+            return False
+        h.request_stop()
+        return True
+
+    def active(self) -> list[str]:
+        return list(self.handles)
+
+
+def _flow_summary(path: Path, builtin: bool) -> dict[str, Any]:
+    r = spec.load(path)
+    if not r.flow:
+        return {"file": path.name, "builtin": builtin, "errors": r.errors}
+    f = r.flow
+    return {
+        "id": f.id, "name": f.name, "file": path.name, "builtin": builtin,
+        "n_nodes": len(f.nodes), "schedule": f.schedule or None,
+        "vram_gb": f.vram_gb, "errors": r.errors, "warnings": r.warnings,
+        "kinds": sorted({n.kind for n in f.nodes.values()}),
+    }
+
+
+def create_app(cfg: Config) -> FastAPI:
+    app = FastAPI(title="QuantFlow", version=__version__)
+    db = DB(cfg.db_path)
+    bus = Bus()
+    mgr = RunManager(cfg, db, bus)
+    sched = Scheduler(cfg.flows_dir, mgr.launch, bus.publish)
+    state = {"scheduler": sched}
+
+    @app.on_event("startup")
+    async def _start() -> None:
+        bus.bind(asyncio.get_running_loop())
+        sched.start()
+
+    @app.on_event("shutdown")
+    async def _stop() -> None:
+        sched.stop()
+
+    # ------------------------------------------------------------ flows
+
+    def _all_flows() -> list[dict]:
+        out: list[dict] = []
+        if BUILTIN_FLOWS.is_dir():
+            out += [_flow_summary(f, True) for f in sorted(BUILTIN_FLOWS.glob("*.y*ml"))]
+        if cfg.flows_dir.is_dir():
+            out += [_flow_summary(f, False) for f in sorted(cfg.flows_dir.glob("*.y*ml"))]
+        return out
+
+    def _find_flow(fid: str) -> Path | None:
+        return spec.find_flow(fid, cfg.flows_dir) or spec.find_flow(fid, BUILTIN_FLOWS)
+
+    @app.get("/api/flows")
+    def flows() -> dict:
+        return {"flows": _all_flows()}
+
+    @app.get("/api/flows/{fid}")
+    def flow_detail(fid: str):
+        p = _find_flow(fid)
+        if not p:
+            return JSONResponse({"error": "flow not found"}, 404)
+        r = spec.load(p)
+        out = {"file": p.name, "yaml": p.read_text(),
+               "errors": r.errors, "warnings": r.warnings}
+        if r.flow:
+            f = r.flow
+            out["flow"] = {
+                "id": f.id, "name": f.name, "vram_gb": f.vram_gb,
+                "schedule": f.schedule, "on_fail": f.on_fail, "on_vram": f.on_vram,
+                "edges": [list(e) for e in f.edges],
+                "nodes": [
+                    {k: v for k, v in vars(n).items() if v not in ("", [], {}, None)}
+                    for n in f.nodes.values()],
+            }
+        return out
+
+    @app.put("/api/flows/{fid}")
+    def flow_save(fid: str, body: FlowBody):
+        tmp = cfg.flows_dir / f".{fid}.tmp.yaml"
+        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(body.yaml)
+        r = spec.load(tmp)
+        if not r.ok:
+            tmp.unlink(missing_ok=True)
+            return JSONResponse({"ok": False, "errors": r.errors,
+                                 "warnings": r.warnings}, 422)
+        assert r.flow
+        target = cfg.flows_dir / f"{r.flow.id}.yaml"
+        tmp.replace(target)
+        return {"ok": True, "flow": r.flow.id, "warnings": r.warnings}
+
+    @app.delete("/api/flows/{fid}")
+    def flow_delete(fid: str):
+        for f in cfg.flows_dir.glob("*.y*ml"):
+            r = spec.load(f)
+            if r.flow and r.flow.id == fid:
+                f.unlink()
+                return {"ok": True}
+        return JSONResponse({"error": "flow not found (or builtin)"}, 404)
+
+    @app.post("/api/flows/validate")
+    def flow_validate(body: FlowBody):
+        tmp = cfg.flows_dir / ".validate-tmp.yaml"
+        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(body.yaml)
+        r = spec.load(tmp)
+        tmp.unlink(missing_ok=True)
+        return {"ok": r.ok, "errors": r.errors, "warnings": r.warnings}
+
+    @app.post("/api/flows/{fid}/run")
+    def flow_run(fid: str):
+        p = _find_flow(fid)
+        if not p:
+            return JSONResponse({"error": "flow not found"}, 404)
+        r = spec.load(p)
+        if not r.ok or not r.flow:
+            return JSONResponse({"ok": False, "errors": r.errors}, 422)
+        return {"ok": True, "run_id": mgr.launch(r.flow)}
+
+    # ------------------------------------------------------------ runs
+
+    @app.get("/api/runs")
+    def runs(limit: int = 50) -> dict:
+        return {"runs": db.list_runs(limit), "active": mgr.active()}
+
+    @app.get("/api/runs/{run_id}")
+    def run_detail(run_id: str):
+        run = db.get_run(run_id)
+        if not run:
+            return JSONResponse({"error": "run not found"}, 404)
+        out = {"run": run, "nodes": db.run_nodes(run_id),
+               "active": run_id in mgr.handles}
+        sj = cfg.runs_dir / run_id / "status.json"
+        if sj.exists():
+            out["status"] = json.loads(sj.read_text())
+        return out
+
+    @app.post("/api/runs/{run_id}/stop")
+    def run_stop(run_id: str):
+        return {"ok": mgr.stop(run_id)}
+
+    @app.get("/api/runs/{run_id}/logs/{node_id}")
+    def run_log(run_id: str, node_id: str):
+        p = cfg.runs_dir / run_id / "logs" / f"{node_id}.log"
+        if not p.exists():
+            return JSONResponse({"error": "no such log"}, 404)
+        return {"log": p.read_text()}
+
+    # ------------------------------------------------------------ SSE
+
+    @app.get("/api/events")
+    async def events(request: Request):
+        q = bus.subscribe()
+
+        async def gen():
+            try:
+                while True:
+                    ev = await q.get()
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            except asyncio.CancelledError:
+                pass
+            finally:
+                bus.unsubscribe(q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    # ------------------------------------------------------------ models / vram
+
+    @app.get("/api/models")
+    def models() -> dict:
+        try:
+            r = httpx.get(f"{cfg.ollama_url}/api/tags", timeout=10)
+            r.raise_for_status()
+            ms = r.json().get("models", [])
+        except Exception as e:
+            return JSONResponse({"error": f"ollama unreachable: {e}"}, 502)
+        return {"models": [
+            {"name": m["name"], "size_gb": round(m["size"] / 1024**3, 1),
+             "footprint_gb": round(m["size"] / 1024**3 * cfg.vram_overhead, 1),
+             "family": (m.get("details") or {}).get("family", ""),
+             "parameter_size": (m.get("details") or {}).get("parameter_size", ""),
+             "quant": (m.get("details") or {}).get("quantization_level", "")}
+            for m in ms]}
+
+    @app.post("/api/models/pull")
+    def model_pull(body: PullBody):
+        def worker() -> None:
+            try:
+                with httpx.stream("POST", f"{cfg.ollama_url}/api/pull",
+                                  json={"name": body.name}, timeout=None) as r:
+                    for line in r.iter_lines():
+                        if not line:
+                            continue
+                        try:
+                            d = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        bus.publish({"type": "pull", "model": body.name,
+                                     "status": d.get("status", ""),
+                                     "completed": d.get("completed"),
+                                     "total": d.get("total")})
+            except Exception as e:
+                bus.publish({"type": "pull", "model": body.name,
+                             "status": f"error: {e}"})
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    @app.get("/api/vram")
+    def vram_state() -> dict:
+        total = vram.detect_total_gb()
+        free = vram.free_gb(cfg.ollama_url)
+        return {"total_gb": total, "free_gb": free,
+                "overhead": cfg.vram_overhead,
+                "sandbox": sandbox_available()}
+
+    # ------------------------------------------------------------ schedules
+
+    @app.get("/api/schedules")
+    def schedules() -> dict:
+        return {"schedules": sched.table()}
+
+    # ------------------------------------------------------------ agent manifest
+
+    @app.get("/api/agent")
+    def agent_manifest() -> dict:
+        return {
+            "name": "QuantFlow", "version": __version__,
+            "concept": "flows = UML activity diagrams in YAML; nodes = agent (opencode) | script | fork | join; runs are parallel-capable, sandboxed, VRAM-checked",
+            "endpoints": [
+                "GET /api/flows · GET/PUT/DELETE /api/flows/<id> · POST /api/flows/validate {yaml}",
+                "POST /api/flows/<id>/run — background; events stream on GET /api/events (SSE)",
+                "GET /api/runs · GET /api/runs/<id> · POST /api/runs/<id>/stop",
+                "GET /api/runs/<id>/logs/<node>",
+                "GET /api/models · POST /api/models/pull {name} · GET /api/vram",
+                "GET /api/schedules — cron flows + next_fire",
+            ],
+            "spec": "see flows/*.yaml — nodes: {id, kind: script|agent|fork|join, run, workdir, agent, model, prompt, produces, timeout_min, on_fail, sandbox{net,write,tools,env,open}}; fork needs branches:[[ids]…] or edges fanning out; edges: [[from,to]]; virtual: start, end",
+            "conventions": [
+                "workspace: $QFLOW_RUN_DIR, $QFLOW_ARTIFACTS, QFLOW_NODE_ID env",
+                "sandbox default: ro fs (workdir+run dir rw), net none (agents: full), clean env",
+                "VRAM: flow vram_gb vs nvidia-smi total; forks need Σbranch peaks <= budget",
+                "on_fail: stop aborts run; continue absorbs; kill-switch POST /api/runs/<id>/stop",
+            ],
+            "cli_equivalents": "qflow validate/run/list/runs/serve/export/doctor",
+        }
+
+    # ------------------------------------------------------------ static UI
+
+    @app.get("/")
+    def index():
+        return FileResponse(WEB / "index.html")
+
+    if WEB.is_dir():
+        app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+    return app
+
+
+def serve(cfg: Config) -> None:
+    cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+    cfg.runs_dir.mkdir(parents=True, exist_ok=True)
+    app = create_app(cfg)
+    print(f"QuantFlow → http://127.0.0.1:{cfg.port}")
+    uvicorn.run(app, host="127.0.0.1", port=cfg.port, log_level="warning")

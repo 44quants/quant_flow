@@ -372,10 +372,12 @@ def _spec_snapshot(flow: Flow) -> dict:
 def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
              emit: Emit = lambda e: None, handle: RunHandle | None = None,
              ollama_url: str = "http://127.0.0.1:11434",
-             overhead: float = vram.DEFAULT_OVERHEAD) -> dict[str, Any]:
+             overhead: float = vram.DEFAULT_OVERHEAD,
+             run_id: str | None = None) -> dict[str, Any]:
     """Execute a flow to completion. Returns a run summary dict."""
-    run_id = secrets.token_hex(6)
+    run_id = run_id or secrets.token_hex(6)
     handle = handle or RunHandle(run_id)
+    handle.run_id = run_id
     run_dir = runs_dir / run_id
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
