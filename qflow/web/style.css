@@ -87,12 +87,6 @@ button.go:active { transform: translateY(0) scale(.95); box-shadow: none; }
 button.go.danger { color: var(--red); border-color: var(--red); }
 button.go.danger:hover { border-color: var(--red);
   box-shadow: 0 0 12px color-mix(in srgb, var(--red) 45%, transparent); }
-.quants-strip { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-.qcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  padding: 10px 14px; min-width: 210px; }
-.qcard .qname { font-weight: 600; font-size: 13px; color: var(--cyan); }
-.qcard .qmeta { color: var(--dim); font-size: 11px; margin-top: 3px; }
-.btnrow { display: flex; gap: 10px; margin-top: 16px; }
 .live-run { display: inline-flex; align-items: center; gap: 7px; margin-top: 8px;
   font-size: 11px; font-family: ui-monospace, "Cascadia Mono", Menlo, monospace; color: var(--cyan);
   background: rgba(79, 214, 232, .08); border: 1px solid rgba(79, 214, 232, .35);
@@ -147,9 +141,9 @@ a.fcard { text-decoration: none; color: inherit; }
 #blocksbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
   background: var(--panel); border-bottom: 1px solid var(--line);
   overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
-.blk-lab.fold { cursor: pointer; user-select: none; }
-.blk-lab.fold:hover { color: var(--txt); }
-.blk-lab.fold .caret { display: inline-block; width: 11px; color: var(--dim); }
+#quants-fold { font-size: 12px; padding: 5px 11px; flex: none;
+  display: inline-flex; align-items: center; gap: 4px; }
+#quants-fold .caret { display: inline-block; width: 10px; }
 #blocksbar.qf-folded #pal-models { display: none; }
 .blk-lab { font-size: 10px; color: var(--dim); text-transform: uppercase;
   letter-spacing: 1px; font-weight: 600; flex: none; }

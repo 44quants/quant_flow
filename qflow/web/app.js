@@ -46,9 +46,7 @@ async function viewFlows() {
   const { flows } = await api.get('/api/flows');
   const page = $('#page');
   page.innerHTML = `<div class="screen"><h1>Flows</h1><div class="flow-cards" id="cards"></div>
-    <div class="btnrow"><button class="primary" id="newflow">+ new flow</button>
-      <button class="go" id="quants-toggle">Show Quants</button></div>
-    <div class="quants-strip" id="quants-strip" hidden></div></div>`;
+    <div style="margin-top:16px"><button class="primary" id="newflow">+ new flow</button></div></div>`;
   const cards = $('#cards');
   for (const f of flows) {
     const c = el('div', 'fcard');
@@ -84,16 +82,6 @@ async function viewFlows() {
       slot.innerHTML = rid
         ? `<a class="live-run" href="#/run/${rid}"><span class="pdot"></span>running · ${rid.slice(0, 8)}</a>` : '';
     }
-  };
-  const qs = $('#quants-strip'), qt = $('#quants-toggle');
-  qs.innerHTML = models.length
-    ? models.map(m => `<div class="qcard"><div class="qname">⟩ ${esc(m.name)}</div>
-        <div class="qmeta">${m.parameter_size || '?'} · ${m.quant || '?'} · ${m.footprint_gb} GB</div></div>`).join('')
-    : '<div class="muted">ollama unreachable</div>';
-  qt.onclick = () => {
-    const show = qs.hidden;
-    qs.hidden = !show;
-    qt.textContent = show ? 'Hide Quants' : 'Show Quants';
   };
   $('#newflow').onclick = async () => {
     const id = prompt('flow id (slug):');
@@ -427,7 +415,7 @@ async function viewEditor(fid) {
         <span class="status${d.errors?.length ? ' err' : ''}" id="vstatus">${d.errors?.length ? 'invalid' : 'unchanged'}</span>
       </div>
       <div id="blocksbar">
-        <span class="blk-lab fold" id="quants-fold"><span class="caret">▾</span>quants</span><div id="pal-models"></div>
+        <button class="go" id="quants-fold"><span class="caret">▾</span>quants</button><div id="pal-models"></div>
         <span class="blk-lab">nodes</span>
         <div class="pal-item" data-new="script">≡ script<div class="sub">shell</div></div>
         <div class="pal-item" data-new="fork">▬ fork<div class="sub">fan out</div></div>
@@ -458,7 +446,7 @@ async function viewEditor(fid) {
     try { localStorage.setItem('qf.quantsFolded', on ? '1' : '0'); } catch {}
   };
   foldBtn.onclick = () => setFold(!bb.classList.contains('qf-folded'));
-  try { setFold(localStorage.getItem('qf.quantsFolded') === '1'); } catch {}
+  try { setFold(localStorage.getItem('qf.quantsFolded') !== '0'); } catch {}
 
   let uid = 0;
   function paintPalette() {
