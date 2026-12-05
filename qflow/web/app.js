@@ -109,37 +109,102 @@ async function viewRun(id) {
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div><div id="monitor"></div></div>`;
   const mon = new Monitor($('#monitor'));
   mon.start();
-  const g = new Graph($('#canvas'), { editable: false, onSelect: sel => sel?.type === 'node' && showLog(sel.id) });
-  let flowSpec = null, runMeta = null;
+  const g = new Graph($('#canvas'), { editable: false,
+    onSelect: sel => sel?.type === 'node' ? pin(sel.id) : unpin() });
+
+  let flowSpec = null, pinned = null, stick = true, hdr = '';
+  const t0 = Date.now();
+  const nidColors = {};
+  const ncol = nid => nidColors[nid] ??=
+    `hsl(${[...nid].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7)} 70% 62%)`;
+
+  function sev(t) {
+    if (/\b(error|failed?|fatal|traceback|denied|refused)\b/i.test(t)) return 'err';
+    if (/\bwarn(ing)?\b/i.test(t)) return 'warn';
+    if (/\b(ok|success|done|completed|pushed|settled)\b/i.test(t)) return 'ok';
+    return '';
+  }
+  function pushLn(cls, nid, text, ts) {
+    const t = $('#trace'); if (!t) return;
+    const time = ts || new Date().toTimeString().slice(0, 8);
+    const div = el('div', `ln ${cls}`);
+    div.innerHTML = `<span class="lt">${time}</span>` +
+      (nid ? `<span class="ntag" style="color:${ncol(nid)}">${esc(nid)}</span>` : '') +
+      `<span class="lmsg">${esc(text)}</span>`;
+    t.appendChild(div);
+    while (t.children.length > 3000) t.firstChild.remove();
+    if (stick) t.scrollTop = t.scrollHeight;
+  }
+  const backbuf = [];
+  function feed(cls, nid, text, ts) {
+    backbuf.push({ cls, nid, text, ts });
+    if (backbuf.length > 4000) backbuf.shift();
+    if (!pinned || nid === pinned) pushLn(cls, nid, text, ts);
+  }
+  function shell() {
+    $('#runlog').innerHTML = `<div class="loghdr">${hdr}</div>` +
+      (pinned ? `<div class="pinbar"><button id="unpin">⟲ live</button><span>pinned · <b>${esc(pinned)}</b></span></div>` : '') +
+      `<div id="trace"></div>`;
+    const t = $('#trace');
+    t.onscroll = () => { stick = t.scrollHeight - t.scrollTop - t.clientHeight < 60; };
+    if (pinned) $('#unpin').onclick = unpin;
+  }
+  function replay() {
+    backbuf.forEach(b => pushLn(b.cls, b.nid, b.text, b.ts));
+    const t = $('#trace'); if (t) t.scrollTop = t.scrollHeight;
+  }
+  async function pin(nid) {
+    pinned = nid; stick = true; shell();
+    const r = await api.get(`/api/runs/${id}/logs/${nid}`);
+    for (const l of (r.log || '(no log yet)').split('\n'))
+      pushLn(sev(l), nid, l);
+    const t = $('#trace'); if (t) t.scrollTop = t.scrollHeight;
+  }
+  function unpin() { if (!pinned) return; pinned = null; stick = true; shell(); replay(); }
 
   async function load() {
     const d = await api.get(`/api/runs/${id}`);
-    runMeta = d.run;
     if (!flowSpec) {
-      const spec = JSON.parse(d.run.spec_json || '{}');
-      flowSpec = spec;
-      g.loadSpec({ nodes: spec.nodes || [], edges: spec.edges || [] });
+      flowSpec = JSON.parse(d.run.spec_json || '{}');
+      g.loadSpec({ nodes: flowSpec.nodes || [], edges: flowSpec.edges || [] });
     }
     const states = d.status?.nodes || {};
     for (const [nid, ns] of Object.entries(states)) g.setNodeState(nid, ns.status);
-    $('#runlog').innerHTML = `<div class="loghdr">run <b>${id}</b> · ${d.run.flow_id} · <span class="st ${d.run.status}">${d.run.status}</span></div>` +
-      `<div class="muted">tap a node for its log</div>`;
-  }
-  async function showLog(nid) {
-    const r = await api.get(`/api/runs/${id}/logs/${nid}`);
-    $('#runlog').innerHTML = `<div class="loghdr">log · <b>${nid}</b></div>` + esc(r.log || '(no log)');
+    const el_ = ((Date.now() - t0) / 1000) | 0;
+    hdr = `run <b>${id}</b> · ${esc(d.run.flow_id)} · <span class="st ${d.run.status}">${d.run.status}</span>` +
+      `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>`;
+    if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
+    // synthesize history for nodes that finished before we arrived
+    if (!load.seeded) {
+      load.seeded = true;
+      for (const n of (d.nodes || []).slice().sort((a, b) =>
+        String(a.finished_at || '').localeCompare(String(b.finished_at || '')))) {
+        const ts = (n.finished_at || n.started_at || '').slice(11, 19);
+        if (n.status === 'done') feed('ev ok', n.node_id, `✓ done ${(JSON.parse(n.detail_json || '{}').duration_s ?? '') + 's'}`, ts);
+        else if (n.status === 'failed') feed('ev err', n.node_id, '✕ failed', ts);
+        else if (n.status === 'running') feed('ev run', n.node_id, '▸ running…', ts);
+        else if (n.status === 'skipped') feed('ev dim', n.node_id, '⊘ skipped', ts);
+      }
+    }
   }
   await load();
+  const tick = setInterval(() => { const e = $('.loghdr .elapsed'); if (e) { const s = ((Date.now() - t0) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; } }, 1000);
   const es = subscribe(ev => {
     if (ev.run_id && ev.run_id !== id) return;
-    if (ev.type === 'node_start') g.setNodeState(ev.node, 'running');
-    if (ev.type === 'node_end') g.setNodeState(ev.node, ev.status);
-    if (ev.type === 'log' && g.sel?.id === ev.node) {
-      const lg = $('#runlog'); lg.append(esc(ev.line) + '\n'); lg.scrollTop = lg.scrollHeight;
+    if (ev.type === 'node_start') {
+      g.setNodeState(ev.node, 'running');
+      feed('ev run', ev.node, '▸ started');
     }
-    if (ev.type === 'run_done') load();
+    if (ev.type === 'node_end') {
+      g.setNodeState(ev.node, ev.status);
+      feed(ev.status === 'done' ? 'ev ok' : ev.status === 'skipped' ? 'ev dim' : 'ev err',
+        ev.node, `${ev.status === 'done' ? '✓' : ev.status === 'skipped' ? '⊘' : '✕'} ${ev.status}`);
+    }
+    if (ev.type === 'log') feed(sev(ev.line), ev.node, ev.line);
+    if (ev.type === 'warn') feed('ev warn', ev.node, `⚠ ${ev.msg || ''}`);
+    if (ev.type === 'run_done') { feed('ev fin', '', `■ run ${ev.status || 'done'}`); load(); }
   });
-  return () => { es.close(); mon.stop(); };
+  return () => { es.close(); mon.stop(); clearInterval(tick); };
 }
 
 // ---------------------------------------------------------------- btop monitor
