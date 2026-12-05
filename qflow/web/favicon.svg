@@ -1,22 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
-  <defs>
-    <linearGradient id="qf-fav-grad" x1="3" y1="3" x2="29" y2="29" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38F2FF" />
-      <stop offset="50%" stop-color="#3B82F6" />
-      <stop offset="100%" stop-color="#7C3AED" />
-    </linearGradient>
-  </defs>
+  
+  <rect x="3" y="5" width="10" height="8" rx="2" fill="#3F3F46" stroke="#A1A1AA" stroke-width="1.5" />
+  <rect x="3" y="19" width="10" height="8" rx="2" fill="#3F3F46" stroke="#A1A1AA" stroke-width="1.5" />
 
   
-  <path d="M 5.6 24.4 A 13 13 0 0 1 24.4 5.6 L 21.3 8.7 A 8.6 8.6 0 0 0 8.7 21.3 Z" fill="url(#qf-fav-grad)" />
-  <path d="M 26.2 7.8 A 13 13 0 0 1 26.2 23.2 L 22.6 20.6 A 8.6 8.6 0 0 0 22.6 10.4 Z" fill="url(#qf-fav-grad)" />
-  <path d="M 23.2 26.2 A 13 13 0 0 1 7.8 26.2 L 10.4 22.6 A 8.6 8.6 0 0 0 20.6 22.6 Z" fill="url(#qf-fav-grad)" />
+  <path d="M 13 9 H 16.5 V 14 H 19" stroke="#F59E0B" stroke-width="2" stroke-linejoin="round" />
+  <path d="M 13 23 H 16.5 V 18 H 19" stroke="#A1A1AA" stroke-width="2" stroke-linejoin="round" />
 
   
-  <polygon points="17.2,18.8 18.8,17.2 26.6,25.0 28.2,23.4 29.5,29.5 23.4,28.2 25.0,26.6" fill="url(#qf-fav-grad)" />
-
-  
-  <circle cx="11.2" cy="13.5" r="1.7" fill="#38F2FF" />
-  <circle cx="18.5" cy="11.5" r="1.6" fill="#818CF8" />
-  <circle cx="11.8" cy="19.5" r="1.6" fill="#38BDF8" />
+  <rect x="19" y="9" width="10" height="14" rx="2.5" fill="#F59E0B" />
+  <path d="M 22.5 13 L 26 16 L 22.5 19" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
 </svg>

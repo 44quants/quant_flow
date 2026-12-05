@@ -1,40 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" fill="none">
   <defs>
-    <linearGradient id="qf-icon-ring" x1="14" y1="14" x2="86" y2="86" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38F2FF" />
-      <stop offset="50%" stop-color="#3B82F6" />
-      <stop offset="100%" stop-color="#7C3AED" />
+    <linearGradient id="qf-honey-icon" x1="59" y1="31" x2="88" y2="69" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="55%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#D97706" />
     </linearGradient>
-    <linearGradient id="qf-icon-arrow" x1="54" y1="54" x2="88" y2="88" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#22D3EE" />
-      <stop offset="100%" stop-color="#6366F1" />
-    </linearGradient>
-    <filter id="qf-icon-glow" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="2.2" result="blur" />
-      <feMerge>
-        <feMergeNode in="blur" />
-        <feMergeNode in="SourceGraphic" />
-      </feMerge>
-    </filter>
   </defs>
 
-  <g filter="url(#qf-icon-glow)">
-    <path d="M 19.76 73.43 A 38 38 0 0 1 73.43 19.76 L 66.07 27.94 A 27 27 0 0 0 27.94 66.07 Z" fill="url(#qf-icon-ring)" />
-    <path d="M 78.74 25.66 A 38 38 0 0 1 78.74 70.34 L 69.84 63.87 A 27 27 0 0 0 69.84 32.13 Z" fill="url(#qf-icon-ring)" />
-    <path d="M 70.34 78.74 A 38 38 0 0 1 25.66 78.74 L 32.13 69.84 A 27 27 0 0 0 63.87 69.84 Z" fill="url(#qf-icon-ring)" />
-    <polygon points="54.65,58.33 58.33,54.65 81.66,77.98 84.91,74.73 87.60,87.60 74.73,84.91 77.98,81.66" fill="url(#qf-icon-arrow)" />
+  
+  <rect x="10" y="17" width="30" height="22" rx="4" fill="#27272A" stroke="#71717A" stroke-width="2.2" />
+  <rect x="16" y="24" width="13" height="3" rx="1.5" fill="#E4E4E7" />
+  <rect x="16" y="30" width="8" height="2.5" rx="1.25" fill="#71717A" />
 
-    <g stroke="url(#qf-icon-ring)" stroke-width="0.9" opacity="0.55">
-      <line x1="35" y1="43" x2="57" y2="36" />
-      <line x1="35" y1="43" x2="36" y2="59" />
-      <line x1="35" y1="43" x2="54" y2="51" />
-      <line x1="57" y1="36" x2="54" y2="51" />
-      <line x1="36" y1="59" x2="54" y2="51" />
-    </g>
+  
+  <rect x="10" y="61" width="30" height="22" rx="4" fill="#27272A" stroke="#71717A" stroke-width="2.2" />
+  <rect x="16" y="68" width="13" height="3" rx="1.5" fill="#E4E4E7" />
+  <rect x="16" y="74" width="8" height="2.5" rx="1.25" fill="#71717A" />
 
-    <circle cx="35" cy="43" r="3.4" fill="#38F2FF" />
-    <circle cx="57" cy="36" r="3.0" fill="#818CF8" />
-    <circle cx="36" cy="59" r="3.0" fill="#38BDF8" />
-    <circle cx="54" cy="51" r="2.6" fill="#60A5FA" />
-  </g>
+  
+  <path d="M 43 28 H 48 Q 51 28 51 31 V 41 Q 51 44 54 44 H 59" stroke="#F59E0B" stroke-width="2.4" stroke-linecap="round" />
+  <path d="M 43 72 H 48 Q 51 72 51 69 V 59 Q 51 56 54 56 H 59" stroke="#A1A1AA" stroke-width="2.4" stroke-linecap="round" />
+
+  
+  <circle cx="40" cy="28" r="3" fill="#F59E0B" />
+  <circle cx="40" cy="72" r="3" fill="#A1A1AA" />
+
+  
+  <rect x="59" y="31" width="29" height="38" rx="5" fill="url(#qf-honey-icon)" />
+  <path d="M 70 43 L 77.5 50 L 70 57" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+
+  
+  <circle cx="59" cy="44" r="2.4" fill="#FFFFFF" />
+  <circle cx="59" cy="56" r="2.4" fill="#E4E4E7" />
+  <line x1="88" y1="50" x2="94" y2="50" stroke="#F59E0B" stroke-width="2.4" />
+  <circle cx="94" cy="50" r="2.6" fill="#FFFFFF" />
 </svg>
