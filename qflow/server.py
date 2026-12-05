@@ -382,6 +382,7 @@ def create_app(cfg: Config) -> FastAPI:
         total = vram.detect_total_gb()
         free = vram.free_gb(cfg.ollama_url)
         return {"total_gb": total, "free_gb": free,
+                "used_real_gb": vram.detect_used_gb(),
                 "overhead": cfg.vram_overhead,
                 "sandbox": sandbox_available()}
 
@@ -433,4 +434,6 @@ def serve(cfg: Config) -> None:
     cfg.runs_dir.mkdir(parents=True, exist_ok=True)
     app = create_app(cfg)
     print(f"QuantFlow → http://127.0.0.1:{cfg.port}")
-    uvicorn.run(app, host="127.0.0.1", port=cfg.port, log_level="warning")
+    # open SSE connections hold the shutdown otherwise → zombie daemon
+    uvicorn.run(app, host="127.0.0.1", port=cfg.port, log_level="warning",
+                timeout_graceful_shutdown=3)

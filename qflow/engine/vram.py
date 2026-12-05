@@ -29,6 +29,20 @@ def detect_total_gb() -> float | None:
         return None
 
 
+def detect_used_gb() -> float | None:
+    """Actual VRAM in use right now, per nvidia-smi (all GPUs summed)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        if out.returncode != 0:
+            return None
+        return sum(int(x.strip()) for x in out.stdout.strip().splitlines()
+                   if x.strip()) / 1024.0
+    except Exception:
+        return None
+
+
 def model_sizes(ollama_url: str) -> dict[str, float]:
     """ollama tag name → blob size in GiB."""
     try:

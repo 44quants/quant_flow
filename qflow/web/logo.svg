@@ -1,16 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-  <!-- QuantFlow mark — dark cell + fork/join DAG, brass source node -->
-  <path d="M32 3.5 C48.3 3.5 60.5 15.7 60.5 32 C60.5 48.3 48.3 60.5 32 60.5 C15.7 60.5 3.5 48.3 3.5 32 C3.5 15.7 15.7 3.5 32 3.5 Z"
-        fill="#101a26" stroke="#4fd6e8" stroke-width="4" stroke-linejoin="round"/>
-  <g fill="none" stroke="#4fd6e8" stroke-width="3.2" stroke-linecap="round">
-    <path d="M21.5 30.5 L36 20.5"/>
-    <path d="M21.5 33.5 L36 43.5"/>
-    <path d="M42.5 21 L50.5 30"/>
-    <path d="M42.5 43 L50.5 34"/>
-  </g>
-  <circle cx="19" cy="32" r="4.8" fill="#d9a441"/>
-  <circle cx="40" cy="19" r="4.4" fill="#101a26" stroke="#4fd6e8" stroke-width="2.6"/>
-  <circle cx="40" cy="45" r="4.4" fill="#101a26" stroke="#4fd6e8" stroke-width="2.6"/>
-  <circle cx="53" cy="32" r="4.4" fill="#101a26" stroke="#4fd6e8" stroke-width="2.6"/>
+  <!-- QuantFlow mark — "Q" from two rounded rectangles: big = the O, small = the tail -->
+  <rect x="10" y="9" width="40" height="40" rx="12" fill="#101a26"
+        stroke="#4fd6e8" stroke-width="5"/>
+  <rect x="30" y="34" width="24" height="10" rx="5" fill="#d9a441"
+        transform="rotate(45 42 39)"/>
 </svg>

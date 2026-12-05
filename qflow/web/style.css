@@ -51,13 +51,15 @@ textarea { resize: vertical; }
   border-radius: 3px; overflow: hidden; vertical-align: middle; margin-left: 8px; }
 #vram .meter i { display: block; height: 100%; background: var(--cyan); }
 
-/* ---- footer (QuantSieve-style) ---- */
+/* ---- footer (QuantSieve-style, non-sticky — scrolls with content) ---- */
 #app-footer { display: flex; align-items: center; justify-content: space-between;
   height: 28px; padding: 0 14px; background: var(--panel);
   border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; }
+body.canvas #app-footer { display: none; }
 
 /* ---- screens ---- */
-#page { height: calc(100% - 80px); overflow-y: auto; }
+#page { min-height: calc(100% - 80px); }
+body.canvas #page { min-height: 0; height: calc(100% - 52px); }
 .screen { padding: 20px; max-width: 1100px; margin: 0 auto; }
 h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 .muted { color: var(--dim); }
@@ -256,6 +258,14 @@ h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
 #trace .ln.ev.warn .lmsg { color: var(--accent); }
 #trace .ln.ev.dim .lmsg { color: var(--dim); }
 #trace .ln.ev.run .lmsg { color: var(--cyan); }
+#trace .ln[data-nid] { cursor: pointer; }
+#trace .ln[data-nid]:hover { background: rgba(79, 214, 232, .05); }
+#trace .ln.xp-open { background: rgba(79, 214, 232, .08); }
+.lnxp { margin: 2px 0 6px 66px; max-height: 40vh; overflow-y: auto;
+  border-left: 2px solid var(--cyan); padding: 6px 10px;
+  background: var(--bg2); border-radius: 0 6px 6px 0;
+  color: #b8c0d0; white-space: pre-wrap; word-break: break-word;
+  font: inherit; }
 #trace .ln.ev.fin .lmsg { color: var(--violet); font-weight: 700; }
 
 /* schedule */

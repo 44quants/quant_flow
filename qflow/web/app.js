@@ -33,10 +33,11 @@ function setNav(key) {
 async function refreshVram() {
   vramState = await api.get('/api/vram');
   const v = $('#vram');
-  if (!vramState.total_gb) { v.textContent = 'vram n/a'; return; }
-  const used = vramState.total_gb - (vramState.free_gb ?? 0);
+  if (!vramState.total_gb) { v.textContent = 'VRAM n/a'; return; }
+  // prefer real hardware usage (nvidia-smi); fall back to the ollama estimate
+  const used = vramState.used_real_gb ?? (vramState.total_gb - (vramState.free_gb ?? 0));
   const pct = Math.round(100 * used / vramState.total_gb);
-  v.innerHTML = `vram <b>${used.toFixed(0)}</b>/${vramState.total_gb.toFixed(0)} GB <span class="meter"><i style="width:${pct}%"></i></span>`;
+  v.innerHTML = `VRAM <b>${used.toFixed(0)}</b>/${vramState.total_gb.toFixed(0)} GB <span class="meter"><i style="width:${pct}%"></i></span>`;
 }
 
 // ---------------------------------------------------------------- screens
@@ -58,7 +59,7 @@ async function viewFlows() {
       <div class="live-slot"></div>
       <div class="row">
         <button data-act="edit">open</button>
-        ${f.errors?.length ? '' : '<button class="primary" data-act="run">▶ run</button>'}
+        ${f.errors?.length ? '' : '<button data-act="run">▶ run</button>'}
         ${f.builtin ? '' : '<button class="danger" data-act="del">delete</button>'}
       </div>`;
     c.onclick = async ev => {
@@ -149,6 +150,7 @@ async function viewRun(id) {
     const t = $('#trace'); if (!t) return;
     const time = ts || new Date().toTimeString().slice(0, 8);
     const div = el('div', `ln ${cls}`);
+    if (nid) div.dataset.nid = nid;
     div.innerHTML = `<span class="lt">${time}</span>` +
       (nid ? `<span class="ntag" style="color:${ncol(nid)}">${esc(nid)}</span>` : '') +
       `<span class="lmsg">${esc(text)}</span>`;
@@ -168,7 +170,29 @@ async function viewRun(id) {
       `<div id="trace"></div>`;
     const t = $('#trace');
     t.onscroll = () => { stick = t.scrollHeight - t.scrollTop - t.clientHeight < 60; };
+    t.onclick = ev => {
+      const ln = ev.target.closest('.ln');
+      if (ln?.dataset.nid) toggleX(ln);
+    };
     if (pinned) $('#unpin').onclick = unpin;
+  }
+  // click a trace line → unfold that node's full log right under it
+  async function toggleX(ln) {
+    if (ln._xp) { ln._xp.remove(); ln._xp = null; ln.classList.remove('xp-open'); return; }
+    const nid = ln.dataset.nid;
+    const xp = el('pre', 'lnxp');
+    xp.style.borderColor = ncol(nid);
+    xp.textContent = '…';
+    ln.after(xp); ln._xp = xp; ln.classList.add('xp-open');
+    try {
+      const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=0`);
+      const lines = r.lines ?? (r.log ? r.log.split('\n') : []);
+      const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
+      xp.textContent = lines
+        .map(l => l.replace(ANSI, ''))
+        .filter(l => l && !l.startsWith('$ bwrap ') && !l.startsWith('# cwd='))
+        .join('\n') || '(log empty)';
+    } catch (e) { xp.textContent = `log unavailable: ${e.message}`; }
   }
   function replay() {
     backbuf.forEach(b => pushLn(b.cls, b.nid, b.text, b.ts));
@@ -610,6 +634,8 @@ let cleanup = null;
 async function route() {
   if (cleanup) { cleanup(); cleanup = null; }
   const h = location.hash || '#/flows';
+  // canvas views (editor, run) fill the viewport and hide the footer
+  document.body.classList.toggle('canvas', h.startsWith('#/run/') || h.startsWith('#/flow/'));
   let m;
   if ((m = h.match(/#\/flow\/([\w-]+)/))) return cleanup = await viewEditor(m[1]);
   if ((m = h.match(/#\/run\/([\w-]+)/))) return cleanup = await viewRun(m[1]);
