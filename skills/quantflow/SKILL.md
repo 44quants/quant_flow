@@ -1,0 +1,114 @@
+---
+name: quantflow
+description: Author, validate, install and run QuantFlow flows — YAML activity-diagram specs that orchestrate local AI agents (opencode "quants") and shell scripts on a single machine. Use when asked to create or edit a QuantFlow flow, build an agent pipeline, schedule agent work, or debug why a flow fails. Triggers: "write a flow", quantflow, qflow, agent pipeline, opencode orchestration, "automate X with agents", defcon-fomo-style flows.
+---
+
+# QuantFlow — flow authoring
+
+QuantFlow runs flows = UML-style activity diagrams. Nodes are `script`
+(bash) or `agent` (headless `opencode run --agent X --auto --model M`),
+linked by edges, fan-out/in through `fork`/`join` bars. One store:
+`~/.local/share/quantflow/flows/*.yaml`. Daemon `qflow serve` :8400 owns
+execution (VRAM gate, scheduler, kill-switch).
+
+## The workflow — always
+
+1. **Draft** the YAML (reference below).
+2. **Validate** before installing — never install unvalidated YAML:
+   `qflow validate <file>` or `POST :8400/api/flows/validate {"yaml": "…"}`
+   → `{ok, errors, warnings}`.
+3. **Install**: `qflow install <file>` or `PUT :8400/api/flows/<id>` with
+   `{"yaml": "…"}` or `{"flow": {<spec object>}}`. Both validate again.
+4. **Run through the daemon**: `POST :8400/api/flows/<id>/run` → `run_id`,
+   then poll `GET /api/runs/<id>` (per-node status/durations) and
+   `GET /api/runs/<id>/logs/<node>`.
+   **Do not** use `qflow run` for real work — it executes in-process,
+   skipping the VRAM gate, scheduler serialization and kill-switch.
+
+## Minimal flow
+
+```yaml
+id: mini-report            # slug [a-zA-Z][a-zA-Z0-9_-]*
+name: Mini report          # display name (optional)
+# vram_gb: 48              # GPU budget — omit for auto (nvidia-smi total); must be >0 if set
+on_fail: stop              # default node failure policy
+# schedule: "0 7 * * *"    # optional cron — daemon fires it
+nodes:
+  - id: gather
+    kind: script
+    run: |
+      echo "data" > $QFLOW_RUN_DIR/data.txt
+    workdir: /home/user/project
+    produces: [data.txt]          # collected into runs/<id>/artifacts/gather/
+  - id: summarize
+    kind: agent
+    agent: myagent                # .opencode/agents/myagent.md in workdir
+    model: ollama/qwen3.8-256k:27b   # provider prefix REQUIRED; "" = agent default
+    workdir: /home/user/project
+    prompt: "Read data.txt from the run dir and summarize it."
+    timeout_min: 30               # 0/omitted = no cap; watchdog kills at deadline
+    on_fail: continue             # absorb this node's failure, keep going
+edges: [[gather, summarize]]
+```
+
+## Node spec
+
+Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
+`model`, `prompt` (agent), `timeout_min`, `on_fail` (stop|continue),
+`produces`, `note`, `sandbox`, `x`,`y` (canvas only — ignored by engine).
+
+- `start`/`end` are virtual terminals — provide them implicitly; real
+  `edges:` may reference `start`/`end` and they render as ● circles.
+- `fork`/`join` bars: declare chains via `branches: [[n1,n2,…],[…]]` **or**
+  fan-out `edges:` — not both. Chains in `branches` don't need `edges:`.
+- `layout: {start: {x,y}, end: {x,y}}` — top-level key holding terminal
+  positions; ignored by the engine.
+
+## Semantics that bite (learned the hard way — respect these)
+
+- **Duplicate YAML keys are rejected** at parse with the line number —
+  hand-editing + UI saves used to create shadowed dups; now they error.
+- **`on_fail`**: `stop` (default) fails the whole run; *inside a fork
+  branch* it aborts only that chain — other chains continue. `continue`
+  marks the node failed but proceeds. Use deliberately: `continue` on
+  agents whose output is optional, `stop` on pipeline-critical steps.
+- **`model`** is passed as `opencode run --model` and wins over agent
+  frontmatter, project `opencode.jsonc`, and global config — it is NOT a
+  hint. Empty/omitted `model:` = no flag → agent default chain applies.
+- **Fork chains run serially** — everything schedules on one GPU;
+  `parallel: true` is accepted but ignored (logged). Don't design for
+  concurrency.
+- **Sandbox is deny-by-default** (bwrap): ro filesystem (workdir + run
+  dir rw), `net: none`, clean env, own PID ns, tmpfs /tmp. Agents get
+  `net: full` implicitly. Open only what you need:
+  ```yaml
+  sandbox:
+    net: full            # outbound network
+    write: [/data/cache] # extra rw paths
+    read: [/opt/data]    # extra ro paths
+    env: [FTP_PASS]      # names only — values come from
+                         # ~/.config/quantflow/secrets.toml, NEVER literals
+    tools: [ffmpeg]      # required binaries (validated)
+    open: true           # escape hatch — disable sandbox entirely
+  ```
+- **Workspace env**: `$QFLOW_RUN_DIR` (shared per run),
+  `$QFLOW_ARTIFACTS`, `$QFLOW_NODE_ID`. Data between nodes goes through
+  files on disk — there is no variable passing.
+- **VRAM**: flow-level `vram_gb` budget vs `nvidia-smi`; `on_vram:
+  fail|warn`. Agents should leave headroom — models load into VRAM.
+- `x`/`y` positions are cosmetic; omit them and the UI auto-snakes a
+  layout. Don't hand-tune unless asked.
+
+## Verify a flow actually works
+
+```bash
+qflow validate <id|file>
+curl :8400/api/flows/<id>            # what the daemon will run
+curl -X POST :8400/api/flows/<id>/run
+curl :8400/api/runs/<rid>            # poll; status: running/done/failed/aborted
+curl :8400/api/runs/<rid>/logs/<node>
+curl -X POST :8400/api/runs/<rid>/stop   # kill-switch
+```
+
+`qflow export <id> -o run.sh` produces standalone bash — useful to review
+exactly what will execute before running it live.

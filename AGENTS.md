@@ -9,6 +9,9 @@ activity diagrams → runnable, schedulable, sandboxed flows.
 `uv` + Python 3.12, typer CLI, stdlib sqlite3, FastAPI + uvicorn, croniter,
 dependency-free vanilla JS + SVG canvas. Command: `qflow`. Daemon port: 8400.
 
+Authoring flows? `skills/quantflow/SKILL.md` is the distilled playbook —
+workflow, spec reference, and the semantics that bite.
+
 ## Orientation
 
 - **Server**: `uv run qflow serve` → `http://127.0.0.1:8400` (UI + API).
@@ -73,7 +76,8 @@ Per-node exceptions under `sandbox:`: `net: full`, `write: [paths]`,
 `~/.config/quantflow/secrets.toml`, never in YAML), `tools: [names]`,
 `open: true` (escape hatch).
 
-VRAM: flow `vram_gb` budget (0 = auto-detect via nvidia-smi); fork
+VRAM: flow `vram_gb` budget (omit = auto-detect via nvidia-smi; must be
+>0 if set); fork
 validation Σ branch peaks ≤ budget; runtime free-check before concurrent
 levels; `on_vram: fail|warn`.
 
