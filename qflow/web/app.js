@@ -126,6 +126,7 @@ async function viewRun(id) {
   setNav('runs');
   const page = $('#page');
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div><div id="monitor"></div></div>`;
+  if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
   const mon = new Monitor($('#monitor'));
   mon.start();
   const g = new Graph($('#canvas'), { editable: false,
@@ -166,9 +167,21 @@ async function viewRun(id) {
     if (!pinned || nid === pinned) pushLn(cls, nid, text, ts);
   }
   function shell() {
-    $('#runlog').innerHTML = `<div class="loghdr">${hdr}</div>` +
+    const rl = $('#runlog');
+    rl.innerHTML = `<div class="rsz" title="drag to resize"></div><div class="loghdr">${hdr}</div>` +
       (pinned ? `<div class="pinbar"><button class="go" id="unpin">⟲ live</button><span>pinned · <b>${esc(pinned)}</b></span></div>` : '') +
       `<div id="trace"></div>`;
+    rl.querySelector('.rsz').onmousedown = e => {
+      e.preventDefault(); e.target.classList.add('on');
+      const mv = ev => rl.style.width =
+        Math.round(Math.min(innerWidth * .8, Math.max(240, innerWidth - ev.clientX))) + 'px';
+      document.addEventListener('mousemove', mv);
+      document.addEventListener('mouseup', () => {
+        e.target.classList.remove('on');
+        document.removeEventListener('mousemove', mv);
+        localStorage['qf.runlogW'] = rl.style.width;
+      }, { once: true });
+    };
     const t = $('#trace');
     t.onscroll = () => { stick = t.scrollHeight - t.scrollTop - t.clientHeight < 60; };
     t.onclick = ev => {
@@ -245,9 +258,10 @@ async function viewRun(id) {
     runStart = Date.parse(d.run.created_at) || t0;
     runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
     const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
-    const cur = focus ? ` · <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] && !done ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}` : '';
-    hdr = `run <b>${id}</b> · ${esc(d.run.flow_id)} · <span class="st ${d.run.status}">${d.run.status}</span>${cur}` +
-      `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>`;
+    const cur = focus ? `<span class="lh-focus">watching <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] && !done ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}</span>` : '';
+    hdr = `<div class="lh-top"><span class="lh-id">run <b>${id}</b></span><span class="st ${d.run.status}">${d.run.status}</span>` +
+      `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span></div>` +
+      `<div class="lh-sub">${esc(d.run.flow_id)}${cur ? ' · ' + cur : ''}</div>`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
     if (!load.seeded) {
       load.seeded = true;
