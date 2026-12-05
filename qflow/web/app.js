@@ -106,7 +106,9 @@ async function viewRuns() {
 async function viewRun(id) {
   setNav('runs');
   const page = $('#page');
-  page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div></div>`;
+  page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div><div id="monitor"></div></div>`;
+  const mon = new Monitor($('#monitor'));
+  mon.start();
   const g = new Graph($('#canvas'), { editable: false, onSelect: sel => sel?.type === 'node' && showLog(sel.id) });
   let flowSpec = null, runMeta = null;
 
@@ -137,7 +139,66 @@ async function viewRun(id) {
     }
     if (ev.type === 'run_done') load();
   });
-  return () => es.close();
+  return () => { es.close(); mon.stop(); };
+}
+
+// ---------------------------------------------------------------- btop monitor
+class Monitor {
+  constructor(box) {
+    this.box = box;
+    this.timer = null;
+    this.hist = { g0: [], g1: [], rx: [], tx: [] };
+  }
+  start() { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
+  stop() { clearInterval(this.timer); this.timer = null; }
+  async tick() {
+    let s;
+    try { s = await api.get('/api/sys'); } catch { return; }
+    this.render(s);
+  }
+  spark(vals, max, color) {
+    if (vals.length < 2) return '';
+    const W = 120, H = 14, pts = vals.slice(-30);
+    const step = W / (pts.length - 1 || 1);
+    const p = pts.map((v, i) => `${(i * step).toFixed(1)},${(H - Math.min(1, v / max) * H).toFixed(1)}`).join(' ');
+    return `<svg class="spark" width="${W}" height="${H}"><polyline points="${p}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
+  }
+  gauge(pct, cls = '') {
+    return `<div class="gauge ${cls}"><i style="width:${Math.min(100, pct)}%"></i></div>`;
+  }
+  render(s) {
+    const h = [];
+    for (const gp of s.gpus || []) {
+      const key = 'g' + gp.index;
+      this.hist[key] = this.hist[key] || [];
+      this.hist[key].push(gp.util_pct);
+      const cls = gp.util_pct > 85 ? 'hot' : gp.util_pct > 50 ? 'warm' : '';
+      h.push(`<div class="mon"><h5>gpu${gp.index} · ${gp.temp_c}°c · ${gp.power_w}w</h5>
+        <div class="big">${gp.util_pct}%</div>${this.gauge(gp.util_pct, cls)}
+        <div class="row2"><span>vram</span><span>${gp.mem_used_gb}/${gp.mem_total_gb}G</span></div>
+        ${this.gauge(100 * gp.mem_used_gb / gp.mem_total_gb)}
+        ${this.spark(this.hist[key], 100, 'var(--cyan)')}</div>`);
+    }
+    if (s.cpu_pct != null) {
+      h.push(`<div class="mon"><h5>cpu · ram</h5>
+        <div class="big">${s.cpu_pct}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
+        <div class="row2"><span>mem</span><span>${s.mem?.used_gb}/${s.mem?.total_gb}G</span></div>
+        ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}</div>`);
+    }
+    const rx = s.net?.rx_kbs ?? 0, tx = s.net?.tx_kbs ?? 0;
+    this.hist.rx.push(rx); this.hist.tx.push(tx);
+    const fmt = k => k > 1024 ? (k / 1024).toFixed(1) + 'M' : k.toFixed(0) + 'K';
+    h.push(`<div class="mon"><h5>net · disk</h5>
+      <div class="row2"><span>↓ rx</span><span>${fmt(rx)}/s</span></div>
+      <div class="row2"><span>↑ tx</span><span>${fmt(tx)}/s</span></div>
+      <div class="row2"><span>disk r</span><span>${s.disk?.r_mbs ?? 0}M/s</span></div>
+      <div class="row2"><span>disk w</span><span>${s.disk?.w_mbs ?? 0}M/s</span></div>
+      ${this.spark(this.hist.rx, Math.max(100, ...this.hist.rx), 'var(--accent)')}</div>`);
+    const oc = (s.ollama || []).map(m =>
+      `<span class="oc">${esc(m.name.split(':')[0])} · ${m.vram_gb}G</span>`).join('') || '<span class="muted">idle</span>';
+    h.push(`<div class="mon"><h5>ollama resident</h5><div>${oc}</div></div>`);
+    this.box.innerHTML = h.join('');
+  }
 }
 
 async function viewSchedule() {

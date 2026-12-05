@@ -90,8 +90,17 @@ Scheduler: `schedule: "<cron>"` in the spec; daemon thread fires runs
 - verified e2e: parallel opencode agents (gemma4 ∥ qwen3.8, files written
   via the write tool inside bwrap), secrets env injection + isolation,
   scheduler cron firing, VRAM runtime gate (refuses oversubscription),
-  bash export incl. agent argv, UI drag/connect/save via selenium.
-- known-untested: `POST /api/models/pull`, real `defcon-fomo` run
-  (touches production bots — ask first), iPad touch on a real device,
-  small-model tool-call flakiness (llama3.1 serializes calls as text —
-  persona must name the `write` tool explicitly; see quant-lab history).
+  bash export incl. agent argv, UI drag/connect/save via selenium,
+  model pull (qwen3.5:4b pulled → ran as agent), `GET /api/sys` +
+  run-view monitor, same-flow dedup (409 on concurrent launch).
+- `qflow/sysmon.py` samples nvidia-smi + /proc deltas + `ollama ps` →
+  `GET /api/sys`; the run view's bottom monitor strip polls it every 2s.
+- `flows/defcon-fomo.yaml` is the faithful port of both bots' run.sh
+  (sweep → agent → wait-obs → normalize → sweep → publish.sh → git
+  commit ×2 as fork branches — chain failures isolate like the original).
+  **NEVER run it without explicit user approval** — it pushes FTP and
+  commits to two production repos.
+- known-untested: real `defcon-fomo` run (production — ask first),
+  iPad touch on a real device, small-model tool-call flakiness
+  (llama3.1 serializes calls as text — persona must name the `write`
+  tool explicitly; see quant-lab history).

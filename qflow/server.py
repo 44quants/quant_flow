@@ -29,6 +29,7 @@ from .db import DB
 from .engine.executor import RunHandle, run_flow
 from .engine import vram
 from .engine.scheduler import Scheduler
+from . import sysmon
 from .engine.sandbox import available as sandbox_available
 
 WEB = Path(__file__).parent / "web"
@@ -76,7 +77,9 @@ class RunManager:
         self.handles: dict[str, RunHandle] = {}
         self._flow_of: dict[str, str] = {}  # run_id -> flow_id (for overlap checks)
 
-    def launch(self, flow: spec.Flow) -> str:
+    def launch(self, flow: spec.Flow) -> str | None:
+        if self.any_running(flow.id):
+            return None  # same-flow runs serialize — engine-level lock
         run_id = secrets.token_hex(6)
         handle = RunHandle(run_id)
         self.handles[run_id] = handle
@@ -228,7 +231,10 @@ def create_app(cfg: Config) -> FastAPI:
         r = spec.load(p)
         if not r.ok or not r.flow:
             return JSONResponse({"ok": False, "errors": r.errors}, 422)
-        return {"ok": True, "run_id": mgr.launch(r.flow)}
+        rid = mgr.launch(r.flow)
+        if rid is None:
+            return JSONResponse({"error": "flow already running"}, 409)
+        return {"ok": True, "run_id": rid}
 
     # ------------------------------------------------------------ runs
 
@@ -349,6 +355,10 @@ def create_app(cfg: Config) -> FastAPI:
                          "status": "success", "pct": 100.0})
         threading.Thread(target=worker, daemon=True).start()
         return {"ok": True, "pulling": name}
+
+    @app.get("/api/sys")
+    def sys_state():
+        return sysmon.sample(cfg.ollama_url)
 
     @app.get("/api/vram")
     def vram_state() -> dict:
