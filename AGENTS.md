@@ -2,44 +2,87 @@
 
 QuantFlow orchestrates small, local AI agents ("quants") as UML-style
 activity diagrams → runnable, schedulable, sandboxed flows.
-Read `PLAN.md` first — it is the design contract.
+"Intelligence in small doses." Read `PLAN.md` — it is the design contract.
 
 ## Stack
 
-`uv` + Python 3.12, typer CLI, stdlib sqlite3, FastAPI (server — M3),
-dependency-free vanilla JS canvas (M4). Command: `qflow`.
+`uv` + Python 3.12, typer CLI, stdlib sqlite3, FastAPI + uvicorn, croniter,
+dependency-free vanilla JS + SVG canvas. Command: `qflow`. Daemon port: 8400.
 
-## Current state — milestone 1 (skeleton)
+## Orientation
 
-Working: spec parsing/validation (`qflow validate`), sequential execution
-of `script` and `agent` nodes (`qflow run`), run records in
-`~/.local/share/quantflow/qflow.db`, run workspaces in
-`~/.local/share/quantflow/runs/<id>/` (logs + artifacts + status.json).
+- **Server**: `uv run qflow serve` → `http://127.0.0.1:8400` (UI + API).
+- **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
+- **Flows**: YAML in `flows/` (builtin, read-only via API) and
+  `~/.local/share/quantflow/flows/` (user). `PUT /api/flows/<id>` accepts
+  `{yaml}` or `{flow: <spec object>}` — the canvas posts the latter.
+- **Runs**: SQLite `~/.local/share/quantflow/qflow.db`; workspaces at
+  `runs/<id>/{logs,artifacts,status.json}`; SSE stream `GET /api/events`.
 
-Not yet: fork/join parallel execution, VRAM budgeting, bwrap sandbox,
-server/UI, scheduler, bash export.
+## CLI
 
 ```bash
-uv run qflow doctor                    # dependency check
+uv run qflow doctor                  # deps: bwrap, opencode, ollama, nvidia-smi
 uv run qflow validate flows/hello.yaml
-uv run qflow run flows/hello.yaml -v   # streams node logs
+uv run qflow run flows/hello.yaml -v # foreground, streams node logs
 uv run qflow list ; uv run qflow runs
+uv run qflow stop <run_id>           # kill-switch (process-group TERM→KILL)
+uv run qflow export <id> -o f.sh     # standalone bash (parallel + bwrap inlined)
+uv run qflow serve                   # daemon: engine + scheduler + UI :8400
+```
+
+## API essentials
+
+```bash
+curl :8400/api/flows                      # list (builtin + user)
+curl -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
+curl -X POST :8400/api/flows/<id>/run     # → {"run_id": ...}
+curl :8400/api/runs | :8400/api/runs/<id> # status + per-node results
+curl -X POST :8400/api/runs/<id>/stop
+curl :8400/api/models | :8400/api/vram | :8400/api/schedules
+curl -N :8400/api/events                  # SSE: node_start/node_end/log/run_done
 ```
 
 ## Flow spec essentials
 
-Nodes: `script` (shell `run:`) and `agent` (headless `opencode run --agent`).
-`fork`/`join` + `branches:` parse and validate now; the M1 executor refuses
-parallel flows politely. Edges wire node ids; `start`/`end` are virtual
-terminals. Data passes through the shared run workspace — nodes get
-`QFLOW_RUN_DIR`, `QFLOW_ARTIFACTS`, `QFLOW_NODE_ID` env vars and declare
-`produces:` files collected into the run's artifacts dir. Per-node:
-`timeout_min`, `on_fail: stop|continue`, `sandbox:` exceptions (schema
-already; enforcement is M2).
+Node kinds: `script` (shell `run:`), `agent` (headless
+`opencode run --agent X --auto --model M`), `fork`/`join` (parallel bars;
+declared `branches:` chains or edge fan-out), `start`/`end` virtual
+terminals. `x`/`y` = canvas positions, ignored by the engine.
+
+Parallelism is topological: the engine groups nodes into levels, runs each
+level's nodes on threads, barriers between levels. A `fork` with declared
+`branches:` runs each branch chain as a thread; a fork without `branches:`
+is a marker — its edge fan-out already parallelizes via levels.
+
+Data passes through the shared run workspace: nodes get `QFLOW_RUN_DIR`,
+`QFLOW_ARTIFACTS`, `QFLOW_NODE_ID` env vars; `produces:` files are collected
+into `runs/<id>/artifacts/<node>/`.
+
+Sandbox (bwrap, strict by default): ro filesystem except workdir + run dir,
+`net: none` (agent nodes get `net: full`), clean env, own PID ns, tmpfs /tmp.
+Per-node exceptions under `sandbox:`: `net: full`, `write: [paths]`,
+`read: [paths]`, `env: [names]` (values from
+`~/.config/quantflow/secrets.toml`, never in YAML), `tools: [names]`,
+`open: true` (escape hatch).
+
+VRAM: flow `vram_gb` budget (0 = auto-detect via nvidia-smi); fork
+validation Σ branch peaks ≤ budget; runtime free-check before concurrent
+levels; `on_vram: fail|warn`.
+
+Scheduler: `schedule: "<cron>"` in the spec; daemon thread fires runs
+(overlap = skip); `/api/schedules` shows next_fire.
 
 ## Conventions
 
 - keep it dependency-free: new JS libs / ORMs / frameworks need a reason —
-  the canvas is vanilla SVG by design (see PLAN.md tech stack).
+  the canvas is vanilla SVG by design (React Flow = named escape hatch,
+  isolated behind the graph.js model/renderer split).
 - executor never silently swallows node failures — `on_fail` decides.
-- verify: `uv run qflow validate <any .yaml you touched>` + a `hello` run.
+- **GPU etiquette**: don't launch flows containing `agent` nodes without
+  checking VRAM use — QuantSieve runs own the GPUs when active; the engine
+  reads `ollama ps` free-VRAM but cross-tool races are possible.
+- verify: `uv run qflow validate <yaml>` + a `hello` run; canvas changes:
+  `node --check qflow/web/*.js`.
+- known-untested: agent nodes end-to-end (needs GPU), `POST /api/models/pull`,
+  scheduler firing, secrets store, real `defcon-fomo` run.

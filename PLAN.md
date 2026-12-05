@@ -283,19 +283,31 @@ quant_flow/
 
 ## Milestones
 
-1. **Skeleton** — spec.py + `qflow validate` + `qflow run` executing
+1. ✅ **Skeleton** — spec.py + `qflow validate` + `qflow run` executing
    sequential script/agent nodes; SQLite run records; run workspace.
-2. **Fork/join engine** — asyncio branch tasks, join semantics, `on_fail`,
-   timeouts, kill-switch; VRAM validator + ledger + runtime preflight.
-   **bwrap sandbox** lands here: default profile, per-node exceptions,
-   secrets store, `qflow doctor`.
-3. **Server** — flows CRUD, runs + SSE, `/api/agent`, models/vram endpoints.
-4. **Canvas v1** — palette, drag, tap-connect, props panel, save/validate;
-   fork VRAM indicator.
-5. **Scheduler** — cron in daemon, overlap policy, next_fire in UI.
-6. **Bash export** + model registry pull; example `defcon-fomo` flow that
-   reproduces run-defcon-fomo.sh (then decompose its internals into nodes).
-7. **Polish** — touch refinements on iPad, dark Omarchy-consistent theme.
+   (Engine is level-based threads, not asyncio — see below.)
+2. ✅ **Fork/join engine** — parallel branches as threads (topological
+   levels), join semantics, `on_fail`, timeouts, kill-switch
+   (process-group SIGTERM→SIGKILL); VRAM validator + free-check +
+   `on_vram`. **bwrap sandbox**: strict default profile, per-node
+   exceptions, secrets store, `qflow doctor`.
+3. ✅ **Server** — flows CRUD+validate+run, runs + SSE, `/api/agent`,
+   models/vram/schedules endpoints, static UI, run-stop kill-switch.
+4. ✅ **Canvas v1** — palette (quant chips from ollama tags), drag,
+   socket→socket bezier connect, props panel, save/validate via
+   `PUT {flow}` → YAML, x/y persisted in spec, minimap, run view with
+   live state coloring + log tails.
+5. ✅ **Scheduler** — cron thread in daemon (`croniter`), overlap=skip,
+   `next_fire` via `/api/schedules` + Schedule screen.
+6. ✅ **Bash export** — `qflow export` standalone script (level-parallel
+   `&`/`wait`, `timeout -k`, bwrap argv inlined; verified parallel).
+   Model pull endpoint (`POST /api/models/pull`) written, untested.
+   `flows/defcon-fomo.yaml` exists — real run pending GPU clearance.
+7. **Polish** — touch refinements on iPad (unverified on device yet).
+
+Deviations from original plan: threads+levels instead of asyncio;
+fork VRAM tinting on canvas not implemented (meter shows global VRAM);
+secrets store + scheduler + pull tested at API level only.
 
 ## Deferred (v2)
 

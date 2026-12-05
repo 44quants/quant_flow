@@ -66,9 +66,11 @@ export class Graph {
       if (b === 'end') { hasEnd = true; eb = '__end'; }
       this.edges.push({ a: ea, b: eb });
     }
-    if (hasStart || !this.edges.length) this.addNodeSilent('__start', 'start', 40, 40);
+    if (hasStart || !this.edges.length) this.addNodeSilent('__start', 'start', 0, 0);
     if (hasEnd) this.addNodeSilent('__end', 'end', 0, 0);
-    if (![...this.nodes.values()].some(n => n.x || n.y)) this.autoLayout();
+    const unpositioned = [...this.nodes.values()].filter(n => n.kind !== 'start' && n.kind !== 'end');
+    if (unpositioned.length && !unpositioned.some(n => n.x || n.y)) this.autoLayout();
+    else this.fitView();
     this.render();
   }
   addNodeSilent(id, kind, x, y, props = {}) {

@@ -70,7 +70,7 @@ async function viewFlows() {
   $('#newflow').onclick = async () => {
     const id = prompt('flow id (slug):');
     if (!id) return;
-    const flow = { id, name: id, nodes: [], edges: [] };
+    const flow = { id, name: id, nodes: [{ id: 'first-step', kind: 'script', run: 'echo hello', x: 200, y: 120 }], edges: [] };
     const r = await api.put(`/api/flows/${id}`, { flow });
     if (r.data.ok) location.hash = `#/flow/${id}`;
     else alert((r.data.errors || ['save failed']).join('\n'));
@@ -341,13 +341,15 @@ async function viewEditor(fid) {
     if (r.data.run_id) location.hash = `#/run/${r.data.run_id}`;
     else alert(JSON.stringify(r.data));
   };
-  document.addEventListener('keydown', e => {
+  const onKey = e => {
     if (e.key === 'Delete' && g.sel && !e.target.closest('input,textarea,select')) {
       if (g.sel.type === 'node') g.removeNode(g.sel.id);
       else g.removeEdge(g.sel.a, g.sel.b);
       g.sel = null; paintProps(null);
     }
-  });
+  };
+  document.addEventListener('keydown', onKey);
+  return () => document.removeEventListener('keydown', onKey);
 }
 
 // ---------------------------------------------------------------- router
@@ -356,7 +358,7 @@ async function route() {
   if (cleanup) { cleanup(); cleanup = null; }
   const h = location.hash || '#/flows';
   let m;
-  if ((m = h.match(/#\/flow\/([\w-]+)/))) return viewEditor(m[1]);
+  if ((m = h.match(/#\/flow\/([\w-]+)/))) return cleanup = await viewEditor(m[1]);
   if ((m = h.match(/#\/run\/([\w-]+)/))) return cleanup = await viewRun(m[1]);
   if (h === '#/runs') return cleanup = await viewRuns();
   if (h === '#/schedule') return viewSchedule();
