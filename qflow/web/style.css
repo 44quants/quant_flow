@@ -132,13 +132,17 @@ a.fcard { text-decoration: none; color: inherit; }
 #f-name { width: 200px; }
 #f-sched { width: 110px; }
 .fb-gap { flex: 1; }
-#flowbar .status { font-size: 11px; color: var(--dim); border: 1px solid
-  var(--line); border-radius: 8px; padding: 3px 10px; }
-#flowbar .status.err { color: var(--red); border-color: var(--red); }
-#flowbar .status.ok { color: var(--green); border-color: var(--green); }
+#flowbar .status { font-size: 11px; color: var(--dim); padding: 3px 4px; }
+#flowbar .status.mod { color: var(--accent); }
+#flowbar .status.err { color: var(--red); }
+#flowbar .status.ok { color: var(--green); }
 #blocksbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
   background: var(--panel); border-bottom: 1px solid var(--line);
   overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.blk-lab.fold { cursor: pointer; user-select: none; }
+.blk-lab.fold:hover { color: var(--txt); }
+.blk-lab.fold .caret { display: inline-block; width: 11px; color: var(--dim); }
+#blocksbar.qf-folded #pal-models { display: none; }
 .blk-lab { font-size: 10px; color: var(--dim); text-transform: uppercase;
   letter-spacing: 1px; font-weight: 600; flex: none; }
 #pal-models { display: flex; gap: 8px; flex: none; }

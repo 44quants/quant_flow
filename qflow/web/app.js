@@ -412,10 +412,10 @@ async function viewEditor(fid) {
         <span class="fb-gap"></span>
         <button class="primary" id="save">save</button>
         <button id="run">▶ run</button>
-        <span class="status" id="vstatus">${d.errors?.length ? 'invalid' : 'ok'}</span>
+        <span class="status${d.errors?.length ? ' err' : ''}" id="vstatus">${d.errors?.length ? 'invalid' : 'unchanged'}</span>
       </div>
       <div id="blocksbar">
-        <span class="blk-lab">quants</span><div id="pal-models"></div>
+        <span class="blk-lab fold" id="quants-fold"><span class="caret">▾</span>quants</span><div id="pal-models"></div>
         <span class="blk-lab">nodes</span>
         <div class="pal-item" data-new="script">≡ script<div class="sub">shell</div></div>
         <div class="pal-item" data-new="fork">▬ fork<div class="sub">fan out</div></div>
@@ -430,7 +430,7 @@ async function viewEditor(fid) {
 
   const g = new Graph($('#canvas'), {
     onSelect: sel => paintProps(sel),
-    onChange: () => { $('#vstatus').textContent = 'modified'; },
+    onChange: () => { const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; },
   });
   g.loadSpec(flow);
   g.fitView();
@@ -438,6 +438,15 @@ async function viewEditor(fid) {
   paintPalette();
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
+
+  const bb = $('#blocksbar'), foldBtn = $('#quants-fold');
+  const setFold = on => {
+    bb.classList.toggle('qf-folded', on);
+    foldBtn.querySelector('.caret').textContent = on ? '▸' : '▾';
+    try { localStorage.setItem('qf.quantsFolded', on ? '1' : '0'); } catch {}
+  };
+  foldBtn.onclick = () => setFold(!bb.classList.contains('qf-folded'));
+  try { setFold(localStorage.getItem('qf.quantsFolded') === '1'); } catch {}
 
   let uid = 0;
   function paintPalette() {

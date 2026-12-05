@@ -362,7 +362,10 @@ export class Graph {
       this.render();
     } else if (this._mode === 'drag' && this._drag) {
       const p = this._evPos(ev);
-      this.moveNode(this._drag.id, p.x - this._drag.dx, p.y - this._drag.dy);
+      const nx = p.x - this._drag.dx, ny = p.y - this._drag.dy;
+      const n = this.nodes.get(this._drag.id);
+      if (Math.abs(nx - n.x) + Math.abs(ny - n.y) > 2) this._drag.moved = true;
+      if (this._drag.moved) this.moveNode(this._drag.id, nx, ny);
     } else if (this._mode === 'connect') {
       const n = this.nodes.get(this._from);
       const p0 = this.socketPos(n, 'out'), p1 = this._evPos(ev);
@@ -377,7 +380,7 @@ export class Graph {
       if (t && this._from !== t.dataset.node) this.addEdge(this._from, t.dataset.node);
       this._tempG.innerHTML = '';
     }
-    if (this._mode === 'drag') this.onChange();
+    if (this._mode === 'drag' && this._drag?.moved) this.onChange();
     this._mode = null; this._drag = null; this._from = null;
     this.svg.style.cursor = '';
     if (this._pointers.size < 2) this._pinch = null;

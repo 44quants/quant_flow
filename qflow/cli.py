@@ -117,7 +117,7 @@ def list_flows():
 @app.command()
 def run(ref: str = typer.Argument(..., help="flow id from the store, or a path to a .yaml"),
         verbose: bool = typer.Option(False, "--verbose", "-v", help="stream node logs live")):
-    """Execute a flow in the foreground (sequential nodes — M1)."""
+    """Execute a flow in the foreground (sequential nodes)."""
     path = _resolve(ref)
     r = spec.load(path)
     for w in r.warnings:
