@@ -55,7 +55,7 @@ class Node:
     model: str = ""
     prompt: str = ""
     produces: list[str] = field(default_factory=list)
-    timeout_min: float = 30.0
+    timeout_min: float = 0.0  # 0 = no timeout (opt-in kill cap)
     on_fail: str = "stop"
     sandbox: dict[str, Any] = field(default_factory=dict)
     branches: list[list[str]] = field(default_factory=list)
@@ -250,9 +250,9 @@ def load(path: str | Path) -> SpecResult:
         node.on_fail = rn.get("on_fail", on_fail)
         if node.on_fail not in ON_FAIL:
             _err(errors, nid, f"on_fail must be one of {sorted(ON_FAIL)}")
-        tm = rn.get("timeout_min", 30)
-        if not isinstance(tm, (int, float)) or tm <= 0:
-            _err(errors, nid, "timeout_min must be a positive number")
+        tm = rn.get("timeout_min", 0)
+        if not isinstance(tm, (int, float)) or tm < 0:
+            _err(errors, nid, "timeout_min must be a non-negative number (0 = no timeout)")
         else:
             node.timeout_min = float(tm)
         wd = rn.get("workdir", "")

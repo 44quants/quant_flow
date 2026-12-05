@@ -544,7 +544,7 @@ async function viewEditor(fid) {
         <div class="field"><label>prompt</label><textarea id="p-prompt" rows="4">${esc(p.prompt || '')}</textarea></div>`
       : `<div class="field"><label>run</label><textarea id="p-run" rows="4">${esc(p.run || '')}</textarea></div>`}
       <div class="field"><label>workdir</label><input id="p-workdir" value="${esc(p.workdir || '')}"></div>
-      <div class="field"><label>timeout (min)</label><input id="p-timeout" type="number" step="0.5" value="${p.timeout_min ?? 30}"></div>
+      <div class="field"><label>timeout (min, 0=none)</label><input id="p-timeout" type="number" step="0.5" min="0" value="${p.timeout_min ?? 0}"></div>
       <div class="field"><label>on_fail</label><select id="p-onfail">
         <option ${p.on_fail !== 'continue' ? 'selected' : ''}>stop</option>
         <option ${p.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></div>
@@ -566,7 +566,7 @@ async function viewEditor(fid) {
         np.prompt = $('#p-prompt')?.value || '';
       }
       np.workdir = $('#p-workdir').value;
-      np.timeout_min = parseFloat($('#p-timeout').value) || 30;
+      np.timeout_min = parseFloat($('#p-timeout').value) || 0;
       np.on_fail = $('#p-onfail').value;
       np.produces = $('#p-produces').value.split(',').map(s => s.trim()).filter(Boolean);
       np.sandbox = np.sandbox || {};

@@ -203,7 +203,7 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     try:
         with open(log_path, "w") as log:
             log.write(f"$ {' '.join(shlex.quote(c) for c in argv)}\n")
-            log.write(f"# cwd={cwd} timeout={node.timeout_min}m sandboxed={sandboxed}\n\n")
+            log.write(f"# cwd={cwd} timeout={f'{node.timeout_min:g}m' if node.timeout_min else 'none'} sandboxed={sandboxed}\n\n")
             log.flush()
             proc = subprocess.Popen(
                 argv, cwd=cwd if not sandboxed else None, env=env,
@@ -212,18 +212,33 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
             )
             ctx.handle.register(nid, proc)
             assert proc.stdout is not None
-            deadline = t0 + node.timeout_min * 60
+            deadline = t0 + node.timeout_min * 60 if node.timeout_min else None
+            if deadline is not None:
+                # kill the group at the deadline — covers silent procs too
+                # (the stdout loop below blocks, so a poll-only check can't)
+                def _timeout_watchdog() -> None:
+                    nonlocal timed_out
+                    try:
+                        proc.wait(timeout=node.timeout_min * 60)
+                    except subprocess.TimeoutExpired:
+                        if not ctx.handle.aborted:
+                            timed_out = True
+                            RunHandle._kill(proc)
+                threading.Thread(target=_timeout_watchdog, daemon=True).start()
             for line in proc.stdout:
                 log.write(line)
                 log.flush()
                 ctx.emit({"type": "log", "node": nid, "line": line.rstrip("\n")})
             while True:
                 code = proc.poll()
-                if code is not None or time.time() > deadline or ctx.handle.aborted:
+                if code is not None or ctx.handle.aborted:
+                    break
+                if deadline is not None and time.time() > deadline:
+                    timed_out = True
                     break
                 time.sleep(0.1)
             if code is None:
-                timed_out = not ctx.handle.aborted
+                timed_out = timed_out or not ctx.handle.aborted
                 RunHandle._kill(proc)
                 proc.wait()
                 code = proc.returncode
@@ -285,6 +300,7 @@ def _run_level(nids: list[str], ctx: _Ctx) -> None:
             status, _ = _exec_node(node, ctx)
             results[nid] = status
             if status == "failed" and node.on_fail == "stop" and not ctx.handle.aborted:
+                ctx.run_failed = True
                 ctx.handle.request_stop()  # stop = abort the run, reap siblings
 
     for nid in nids:
@@ -436,8 +452,8 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
         if ctx.run_failed or handle.aborted:
             break
 
-    if handle.aborted:
-        return finish("aborted", "stopped by kill-switch")
     if ctx.run_failed:
         return finish("failed", "a node failed (on_fail=stop)")
+    if handle.aborted:
+        return finish("aborted", "stopped by kill-switch")
     return finish("completed")
