@@ -111,7 +111,7 @@ async function viewRuns() {
         <td><span class="st ${r.status}">${r.status}</span></td>
         <td>${r.created_at.slice(0, 19).replace('T', ' ')}</td>
         <td>${(r.finished_at || '—').slice(0, 19).replace('T', ' ')}</td>
-        <td>${active.includes(r.id) ? `<button class="danger" data-stop="${r.id}">■ stop</button>` : ''}</td>
+        <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>` : ''}</td>
       </tr>`).join('')}</table>`;
     w.querySelectorAll('[data-stop]').forEach(b => b.onclick = async () => {
       await api.post(`/api/runs/${b.dataset.stop}/stop`); paint();
@@ -167,7 +167,7 @@ async function viewRun(id) {
   }
   function shell() {
     $('#runlog').innerHTML = `<div class="loghdr">${hdr}</div>` +
-      (pinned ? `<div class="pinbar"><button id="unpin">⟲ live</button><span>pinned · <b>${esc(pinned)}</b></span></div>` : '') +
+      (pinned ? `<div class="pinbar"><button class="go" id="unpin">⟲ live</button><span>pinned · <b>${esc(pinned)}</b></span></div>` : '') +
       `<div id="trace"></div>`;
     const t = $('#trace');
     t.onscroll = () => { stick = t.scrollHeight - t.scrollTop - t.clientHeight < 60; };
@@ -430,12 +430,13 @@ async function viewEditor(fid) {
 
   const g = new Graph($('#canvas'), {
     onSelect: sel => paintProps(sel),
-    onChange: () => { const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; },
+    onChange: () => { const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; $('#save').disabled = false; },
   });
   g.loadSpec(flow);
   g.fitView();
   paintFlowProps(flow);
   paintPalette();
+  $('#save').disabled = true;  // unchanged until first edit
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
 
@@ -462,7 +463,7 @@ async function viewEditor(fid) {
     $('#pull-zone').innerHTML = `
       <div id="pull-box">
         <input id="pull-name" placeholder="pull quant, e.g. qwen3.5:4b">
-        <button id="pull-btn">pull</button>
+        <button class="go" id="pull-btn">pull</button>
       </div>
       <div id="pulls"></div>`;
     $('#pull-btn').onclick = async () => {
@@ -507,6 +508,7 @@ async function viewEditor(fid) {
       <label class="fb-f">vram <input id="f-vram" type="number" value="${f.vram_gb || ''}" placeholder="auto" title="vram_gb budget, empty = auto"></label>
       <label class="fb-f">cron <input id="f-sched" value="${esc(f.schedule || '')}" placeholder="0 7 * * *"></label>
       <label class="fb-f">on_fail <select id="f-onfail"><option>stop</option><option ${f.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></label>`;
+    $('#flow-props').onchange = () => g.onChange();
   }
 
   function paintProps(sel) {
@@ -514,7 +516,7 @@ async function viewEditor(fid) {
     if (!sel) { pb.innerHTML = '<span class="muted">select a node or an edge</span>'; return; }
     if (sel.type === 'edge') {
       pb.innerHTML = `<div class="field"><label>edge</label><div>${sel.a} → ${sel.b}</div></div>
-        <div class="actions"><button class="danger" id="del-edge">delete edge</button></div>`;
+        <div class="actions"><button class="go danger" id="del-edge">delete edge</button></div>`;
       $('#del-edge').onclick = () => { g.removeEdge(sel.a, sel.b); g.sel = null; g.render(); paintProps(null); };
       return;
     }
@@ -525,7 +527,7 @@ async function viewEditor(fid) {
     if (n.kind === 'fork' || n.kind === 'join') {
       pb.innerHTML = `<div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
         <div class="field"><label>note</label><input id="p-note" value="${esc(p.note || '')}"></div>
-        <div class="actions"><button class="danger" id="del-node">delete</button></div>`;
+        <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
       bindProps(n, ['id', 'note']);
       return;
     }
@@ -550,7 +552,7 @@ async function viewEditor(fid) {
       </div></div>
       <div class="field"><label>write paths (comma)</label><input id="p-sbwrite" value="${esc((p.sandbox?.write || []).join(', '))}"></div>
       <div class="field"><label>env names (comma)</label><input id="p-sbenv" value="${esc((p.sandbox?.env || []).join(', '))}"></div>
-      <div class="actions"><button class="danger" id="del-node">delete</button></div>`;
+      <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
 
     const apply = () => {
       const np = n.props;
@@ -608,7 +610,7 @@ async function viewEditor(fid) {
     spec.on_fail = $('#f-onfail').value;
     const r = await api.put(`/api/flows/${flow.id}`, { flow: spec });
     const vs = $('#vstatus');
-    if (r.data.ok) { vs.textContent = 'saved ✓'; vs.className = 'status ok'; }
+    if (r.data.ok) { vs.textContent = 'saved ✓'; vs.className = 'status ok'; $('#save').disabled = true; }
     else { vs.textContent = (r.data.errors || ['error'])[0]; vs.className = 'status err'; }
   };
   $('#run').onclick = async () => {
