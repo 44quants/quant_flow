@@ -1,9 +1,12 @@
 # QuantFlow — plan
 
-Visual orchestration for small, local AI agents ("quants"). Draw a UML-style
-activity diagram on a canvas → it becomes a runnable, schedulable flow.
-Same stack as QuantSieve: `uv` + FastAPI + SQLite + dependency-free vanilla JS
-+ typer CLI. Command: `qflow`. Server: `qflow serve` → `127.0.0.1:8400`.
+> **Intelligence in small doses.** Small, local AI agents ("quants") composed
+> into flows — visual, schedulable, sandboxed.
+
+Draw a UML-style activity diagram on a node-graph canvas → it becomes a
+runnable, schedulable flow. Same stack as QuantSieve: `uv` + FastAPI + SQLite
++ dependency-free vanilla JS + typer CLI. Command: `qflow`. Server:
+`qflow serve` → `127.0.0.1:8400`. Target platform: Linux (Omarchy/Arch first).
 
 Grounded in prior art: `defcon` and `fomo` both run
 `opencode run --agent X` headless → the agent writes `agent/out/obs.jsonl` →
@@ -76,10 +79,15 @@ nodes:
     run: bash scripts/publish.sh
     workdir: ~/projects/fomo
     on_fail: continue
+    sandbox:
+      net: full                 # default: none — FTP upload needs it
+      env: [FTP_PASS]           # resolved from secrets store at runtime
   - id: backup-logs
     kind: script
     run: rsync -a logs/ ~/backups/fomo/
     workdir: ~/projects/fomo
+    sandbox:
+      write: [~/backups]        # outside workdir — must be declared
 
 edges:
   - [start, defcon]
@@ -104,6 +112,47 @@ branch; the fork fans out to branch heads, branch tails feed the join.
   workdir's `opencode.jsonc` for provider limits/compaction — the FomoBot
   lessons carry over for free). `script` node → subprocess with env:
   `QFLOW_RUN_ID`, `QFLOW_RUN_DIR`, `QFLOW_ARTIFACTS`, upstream `produces` paths.
+
+## Safety model — strict by default
+
+Nodes do real work — agents, scripts, git, OS tools — so the sandbox is a
+first-class feature, not a lint. The honest boundary isn't pattern-matching
+"dangerous commands"; it's constraining what a process can *touch*. On
+Linux/Omarchy that's `bubblewrap` (unprivileged user namespaces — Flatpak's
+tech, one `pacman` away; `qflow doctor` checks for it).
+
+**Default profile** (every node, unless it opts out per-field):
+
+| resource    | default |
+|-------------|---------|
+| filesystem  | read-only everywhere; rw only `workdir` + `runs/<id>/` |
+| network     | `none` (`--unshare-net`) |
+| environment | clean env; only `QFLOW_*` + declared `env:`/`secrets:` |
+| processes   | own PID ns, `--die-with-parent`, kill-switch reaps the tree |
+| time        | hard `timeout_min` → SIGTERM → SIGKILL |
+
+**Per-node exceptions** in the spec — explicit, greppable, versionable:
+
+```yaml
+sandbox:
+  net: full | none            # default none
+  write: [~/backups/fomo]     # extra rw paths beyond workdir + run dir
+  read: [/etc/ssl]            # extra ro paths (defaults already ro-bind /)
+  tools: [bash, node, git]    # PATH allowlist — engine bind-mounts a dir of
+                            # symlinks; SOFT rail (absolute paths bypass it)
+  env: [FTP_HOST, FTP_PASS]   # names resolved from secrets store
+  # open: true               # escape hatch — run unsandboxed, loudly flagged
+```
+
+- **Secrets**: `~/.config/quantflow/secrets.toml` (chmod 600) — names resolved
+  at exec time; never in YAML, never in the run record, masked in logs.
+  This replaces the `ftp.txt` pattern properly.
+- **Agents are inside too**: opencode runs under the same bwrap profile; its
+  own tool-permission prompts become a second, narrower layer.
+- **Spec validator lints**: `rm -rf`, `sudo`, writes outside declared paths in
+  `run:` strings → warnings unless silenced with an explicit `allow:` field.
+- Honest limits: `tools:` is convenience, not a boundary (absolute paths
+  bypass); `net: local` (ollama-only) needs a namespaced proxy → v2.
 - Run workspace `runs/<id>/`: `artifacts/` (declared outputs collected),
   `logs/<node>.log`, `status.json`. Workspace for files = the data-passing
   model — matches the obs.jsonl contract, debuggable after the fact.
@@ -133,22 +182,40 @@ branch; the fork fans out to branch heads, branch tails feed the join.
   shows `next_fire`; missed fires (daemon down) are reported, not silently
   backfilled. Overlap policy per flow: `skip` (default) | `queue` | `allow`.
 
-## Canvas / UI
+## Canvas / UI — Blender/Unreal nodes in UML grammar, with AI vibes
 
 Dependency-free vanilla JS + SVG (QuantSieve approach — no node_modules, no
-build). UML activity-diagram visual language:
+build). The interaction language of Blender shader nodes / Unreal Blueprints,
+the semantics of a UML activity diagram, the finish of a modern AI tool
+(ComfyUI is the proof this language is AI-native):
 
-- nodes = rounded rects (agent = model-tinted, script = neutral),
-  fork/join = thick bars, start/end = UML circles;
-- touch-first: drag quants from a palette onto the canvas (Pointer Events,
-  big hit targets, snap grid), tap two ports to connect, pinch/pan;
-- palette: quants built from ollama tags (drag a model = new agent node),
-  script node, fork/join bar, plus palette of saved snippets;
-- right panel = node props (model picker with sizes + footprint estimate,
-  prompt, timeout, on_fail, produces);
-- fork bars show live ΣVRAM vs. budget — red when infeasible, before save;
-- screens: **Flows** (list + editor), **Runs** (live SSE + history, like
-  QuantSieve's Runs tab), **Schedule**.
+- **Canvas**: dark (Omarchy palette), subtle dot-grid that drifts with pan,
+  gentle accent-mesh vignette; pinch zoom + two-finger pan on iPad, minimap
+  bottom-right, zoom-to-fit.
+- **Nodes**: rounded rects with a header band (kind glyph ⟩ agent / ≡ script
+  / ▬ fork-join) and colored **socket ports** — in on the left, out on the
+  right, Blender-style. Agent nodes carry a model-tinted accent border;
+  script nodes neutral; fork/join drawn as thick UML bars spanning their
+  lanes; start/end as UML circles.
+- **Edges**: smooth cubic-bezier "noodles" with hover thicken; during a run
+  they show animated flow dashes and the active node's aura pulses —
+  data visibly moving through the diagram is the "AI vibe".
+- **Interaction**: drag quants from a left palette drawer onto the canvas
+  (Pointer Events — mouse + touch unified, ≥44px hit targets, snap grid),
+  drag from socket to socket to connect (or tap-tap on touch), box-select,
+  long-press context menu on iPad.
+- **Palette**: quant chips built from ollama tags (dragging a model spawns
+  an agent node), script, fork/join bar, saved snippets.
+- **Props panel** (right): model picker with size + footprint estimate,
+  prompt editor, timeout, on_fail, produces, sandbox toggles shown as
+  visible exception chips — the strict profile is the default chip state.
+- **VRAM meter**: top bar gauge of the flow's footprint vs. budget; fork
+  bars tint red when their Σ exceeds budget — before you ever save.
+- **Run view**: same canvas, live state overlay (SSE): node aura + spinner,
+  green/red completion rings, tap a node → its log tail.
+- Screens: **Flows** (list + editor), **Runs** (live + history, QuantSieve's
+  Runs-tab pattern), **Schedule**, **Secrets** (names only — values
+  write-once, never re-displayed).
 - model picker data: `GET /api/models` proxies `ollama /api/tags`; "pull new"
   box searches the ollama registry and runs `ollama pull` (SSE progress).
 
@@ -161,8 +228,10 @@ qflow validate <file.yaml>
 qflow run <id|file.yaml>       # foreground, streams node progress
 qflow runs | qflow show <run>  # history, per-node status/logs
 qflow stop <run>               # kill-switch
+qflow doctor                   # check deps: bwrap, opencode, ollama, nvidia-smi
 qflow export <id>              # best-effort standalone bash (locks, wait,
-                               # timeouts inlined; daemon features absent)
+                               # timeouts inlined; sandbox kept via bwrap if
+                               # present, daemon features absent)
 qflow schedule <id> --cron "0 7 * * *" | --off
 qflow models                   # ollama tags + footprint estimates
 ```
@@ -200,6 +269,8 @@ quant_flow/
    sequential script/agent nodes; SQLite run records; run workspace.
 2. **Fork/join engine** — asyncio branch tasks, join semantics, `on_fail`,
    timeouts, kill-switch; VRAM validator + ledger + runtime preflight.
+   **bwrap sandbox** lands here: default profile, per-node exceptions,
+   secrets store, `qflow doctor`.
 3. **Server** — flows CRUD, runs + SSE, `/api/agent`, models/vram endpoints.
 4. **Canvas v1** — palette, drag, tap-connect, props panel, save/validate;
    fork VRAM indicator.
@@ -211,5 +282,7 @@ quant_flow/
 ## Deferred (v2)
 
 Decision diamonds/branching on data, sub-flow nodes, `llm` node kind (plain
-ollama chat, no opencode), retries/backoff, secrets handling (ftp.txt-style),
-artifact schema validation, cross-machine runners.
+ollama chat, no opencode), retries/backoff, `net: local` tier (ollama-only via
+namespaced proxy), `confirm: true` nodes that pause for UI approval, artifact
+schema validation, cross-machine runners, Wayland/GUI-tool support inside the
+sandbox.
