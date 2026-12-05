@@ -132,6 +132,7 @@ async function viewRun(id) {
     onSelect: sel => sel?.type === 'node' ? pin(sel.id) : unpin() });
 
   let flowSpec = null, pinned = null, stick = true, hdr = '';
+  let runStart = 0, runEnd = 0;      // run window for the header timer
   let focus = null, manual = false;        // which node's log the trace tails
   const offsets = {}, startedAt = {};      // nid -> next line / start ms
   const t0 = Date.now();
@@ -180,7 +181,7 @@ async function viewRun(id) {
   async function toggleX(ln) {
     if (ln._xp) { ln._xp.remove(); ln._xp = null; ln.classList.remove('xp-open'); return; }
     const nid = ln.dataset.nid;
-    const xp = el('pre', 'lnxp');
+    const xp = el('div', 'lnxp');
     xp.style.borderColor = ncol(nid);
     xp.textContent = '…';
     ln.after(xp); ln._xp = xp; ln.classList.add('xp-open');
@@ -188,10 +189,11 @@ async function viewRun(id) {
       const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=0`);
       const lines = r.lines ?? (r.log ? r.log.split('\n') : []);
       const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
-      xp.textContent = lines
-        .map(l => l.replace(ANSI, ''))
+      const body = lines
+        .map(l => l.replace(ANSI, '').replace(/\s+$/, ''))
         .filter(l => l && !l.startsWith('$ bwrap ') && !l.startsWith('# cwd='))
-        .join('\n') || '(log empty)';
+        .map(l => `<div class="l ${sev(l)}">${esc(l)}</div>`).join('');
+      xp.innerHTML = body || '(log empty)';
     } catch (e) { xp.textContent = `log unavailable: ${e.message}`; }
   }
   function replay() {
@@ -239,8 +241,11 @@ async function viewRun(id) {
       g.setNodeState(nid, ns.status);
       if (ns.status === 'running') { runningNid = nid; if (!startedAt[nid]) startedAt[nid] = Date.parse(ns.started_at || '') || Date.now(); }
     }
-    const el_ = ((Date.now() - t0) / 1000) | 0;
-    const cur = focus ? ` · <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}` : '';
+    const done = !['running', 'queued', 'pending'].includes(d.run.status);
+    runStart = Date.parse(d.run.created_at) || t0;
+    runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
+    const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
+    const cur = focus ? ` · <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] && !done ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}` : '';
     hdr = `run <b>${id}</b> · ${esc(d.run.flow_id)} · <span class="st ${d.run.status}">${d.run.status}</span>${cur}` +
       `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
@@ -263,7 +268,7 @@ async function viewRun(id) {
   await load();
   const tick = setInterval(() => {
     const e = $('.loghdr .elapsed');
-    if (e) { const s = ((Date.now() - t0) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; }
+    if (e && runStart) { const s = (((runEnd || Date.now()) - runStart) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; }
     if (focus) tail();
   }, 1500);
   const es = subscribe(ev => {
