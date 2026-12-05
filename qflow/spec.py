@@ -25,7 +25,8 @@ NODE_KEYS = {
     "id", "kind", "run", "workdir", "agent", "model", "prompt",
     "produces", "timeout_min", "on_fail", "sandbox", "branches", "note",
 }
-FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "nodes", "edges", "start", "end"}
+FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "on_vram",
+             "nodes", "edges", "start", "end"}
 
 _ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _CRON_RE = re.compile(r"^(\S+ +){4}\S+$")
@@ -70,6 +71,7 @@ class Flow:
     vram_gb: float | None = None
     schedule: str = ""
     on_fail: str = "stop"
+    on_vram: str = "fail"  # fail | warn — what to do when a fork exceeds budget
 
     def predecessors(self) -> dict[str, list[str]]:
         preds: dict[str, list[str]] = {n: [] for n in self.nodes}
@@ -121,6 +123,32 @@ class Flow:
                 out.update(br)
         return out
 
+    def resolve_branches(self, fork: Node) -> list[list[str]]:
+        """A fork's branch chains.
+
+        Declared `branches:` win; otherwise derived from the graph: each
+        outgoing edge of the fork starts a branch, which chains until a node
+        with >1 predecessor (the join) or a dead end.
+        """
+        if fork.branches:
+            return fork.branches
+        succ = self.successors()
+        preds = self.predecessors()
+        chains: list[list[str]] = []
+        for head in succ.get(fork.id, []):
+            chain = [head]
+            seen = {head}
+            cur = head
+            while True:
+                nxt = [s for s in succ.get(cur, []) if len(preds.get(s, [])) <= 1 and s not in seen]
+                if not nxt:
+                    break
+                cur = nxt[0]
+                seen.add(cur)
+                chain.append(cur)
+            chains.append(chain)
+        return chains
+
 
 @dataclass
 class SpecResult:
@@ -163,6 +191,10 @@ def load(path: str | Path) -> SpecResult:
     on_fail = raw.get("on_fail", "stop")
     if on_fail not in ON_FAIL:
         _err(errors, fid, f"on_fail must be one of {sorted(ON_FAIL)}")
+
+    on_vram = raw.get("on_vram", "fail")
+    if on_vram not in ("fail", "warn"):
+        _err(errors, fid, "on_vram must be 'fail' or 'warn'")
 
     vram = raw.get("vram_gb")
     if vram is not None and (not isinstance(vram, (int, float)) or vram <= 0):
@@ -257,14 +289,16 @@ def load(path: str | Path) -> SpecResult:
                 warnings.append(f"{nid}: no workdir — agent runs in CWD")
         elif kind == "fork":
             brs = rn.get("branches")
-            if not isinstance(brs, list) or not brs:
-                _err(errors, nid, "fork requires non-empty 'branches' (list of node-id chains)")
+            if brs is not None and not isinstance(brs, list):
+                _err(errors, nid, "'branches' must be a list of node-id chains")
                 brs = []
+            brs = brs or []  # absent → derived from edges at run time
             seen_in_fork: set[str] = set()
             parsed: list[list[str]] = []
             for bi, br in enumerate(brs):
                 if not isinstance(br, list) or not br:
-                    _err(errors, nid, f"branches[{bi}] must be a non-empty list of node ids")
+                    if brs:
+                        _err(errors, nid, f"branches[{bi}] must be a non-empty list of node ids")
                     continue
                 chain = []
                 for bid in br:
@@ -319,6 +353,18 @@ def load(path: str | Path) -> SpecResult:
                 elif nodes[bid].kind in ("fork", "join"):
                     _err(errors, nd.id, f"branch node '{bid}' may not be a {nodes[bid].kind}")
 
+    # a node may not live in two different forks' declared branches
+    owner: dict[str, str] = {}
+    for nd in nodes.values():
+        if nd.kind != "fork":
+            continue
+        for br in nd.branches:
+            for bid in br:
+                if bid in owner and owner[bid] != nd.id:
+                    _err(errors, bid,
+                         f"node is in branches of both '{owner[bid]}' and '{nd.id}'")
+                owner[bid] = nd.id
+
     # fork/join pairing: every fork should reach a join (warn only — a fork
     # may legitimately fan out to independent tails in later engine versions)
     if any(n.kind == "fork" for n in nodes.values()) and not any(
@@ -335,6 +381,7 @@ def load(path: str | Path) -> SpecResult:
         vram_gb=vram,
         schedule=str(sched or ""),
         on_fail=on_fail,
+        on_vram=on_vram,
     )
 
     # cycle / DAG check
@@ -343,6 +390,12 @@ def load(path: str | Path) -> SpecResult:
             flow.levels()
         except ValueError as e:
             _err(errors, fid, str(e))
+
+    # fork sanity: needs at least one resolvable branch
+    if flow:
+        for nd in flow.nodes.values():
+            if nd.kind == "fork" and not flow.resolve_branches(nd):
+                _err(errors, nd.id, "fork has no branches (declare 'branches:' or wire edges out of it)")
 
     return SpecResult(flow if not errors else None, errors, warnings)
 

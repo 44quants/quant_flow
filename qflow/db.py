@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,22 +46,26 @@ CREATE TABLE IF NOT EXISTS node_results (
 class DB:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._c = sqlite3.connect(str(path))
+        self._c = sqlite3.connect(str(path), check_same_thread=False)
+        self._lock = threading.Lock()  # parallel branches share the conn
         self._c.row_factory = sqlite3.Row
         self._c.execute("PRAGMA journal_mode=WAL")
         self._c.execute("PRAGMA foreign_keys=ON")
         self._c.executescript(_SCHEMA)
 
     def _x(self, q: str, a: tuple = ()) -> sqlite3.Cursor:
-        cur = self._c.execute(q, a)
-        self._c.commit()
-        return cur
+        with self._lock:
+            cur = self._c.execute(q, a)
+            self._c.commit()
+            return cur
 
     def _q(self, q: str, a: tuple = ()) -> list[sqlite3.Row]:
-        return list(self._c.execute(q, a))
+        with self._lock:
+            return list(self._c.execute(q, a))
 
     def _one(self, q: str, a: tuple = ()) -> sqlite3.Row | None:
-        return self._c.execute(q, a).fetchone()
+        with self._lock:
+            return self._c.execute(q, a).fetchone()
 
     # ------------------------------------------------------------ runs
 

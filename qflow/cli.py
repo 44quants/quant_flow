@@ -102,7 +102,8 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
             console.print(f"  [cyan]▸ {ev['node']}[/] [dim]{ev['kind']}[/] running…")
         elif t == "node_end":
             if ev["status"] == "done":
-                console.print(f"  [green]✓ {ev['node']}[/] [dim]{ev.get('duration_s')}s[/]")
+                dur = ev.get("duration_s")
+                console.print(f"  [green]✓ {ev['node']}[/]" + (f" [dim]{dur}s[/]" if dur is not None else ""))
             elif ev["status"] == "skipped":
                 console.print(f"  [dim]– {ev['node']} skipped[/]")
             else:

@@ -1,14 +1,17 @@
-"""Flow executor — milestone 1: sequential script/agent nodes.
+"""Flow executor.
 
-Walks the flow's topological levels; M1 requires a linear chain (a fork
-or a level with >1 node fails loudly — parallel execution lands in M2).
+Model: topological levels, each level's nodes run concurrently in threads.
+A fork with declared `branches:` expands into one thread per chain
+(chains run sequentially internally). Joins are barriers — nothing past a
+join starts until everything before it finished, by construction.
 
-Per node: subprocess in its workdir, output teed to runs/<id>/logs/<node>.log
-+ the caller's stream, own process group so timeout/kill reaps the tree,
-declared `produces` files collected into runs/<id>/artifacts/<node>/.
+Per node: subprocess (sandboxed via bubblewrap — see sandbox.py) in its
+workdir, output teed to runs/<id>/logs/<node>.log + the caller's emit, own
+process group so timeout/abort/kill-switch reaps the tree, declared
+`produces` files collected into runs/<id>/artifacts/<node>/.
 
-No sandboxing yet (M2) — nodes run with the user's privileges and env,
-exactly like their bash run.sh scripts do today.
+VRAM: design-time validate_flow before starting (errors abort unless
+on_vram=warn); runtime free-space check before every concurrent level.
 """
 from __future__ import annotations
 
@@ -19,13 +22,14 @@ import shlex
 import shutil
 import signal
 import subprocess
-import tomllib
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from ..db import DB
 from ..spec import Flow, Node
+from . import sandbox, vram
 
 Emit = Callable[[dict], None]
 
@@ -34,13 +38,56 @@ _ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM",
              "SSH_AUTH_SOCK")
 
 
+class RunHandle:
+    """Live-run control handle — the kill-switch."""
+
+    def __init__(self, run_id: str):
+        self.run_id = run_id
+        self._abort = threading.Event()
+        self._procs: dict[str, subprocess.Popen] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def aborted(self) -> bool:
+        return self._abort.is_set()
+
+    def register(self, node_id: str, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs[node_id] = proc
+        if self.aborted:
+            self._kill(proc)
+
+    def unregister(self, node_id: str) -> None:
+        with self._lock:
+            self._procs.pop(node_id, None)
+
+    def request_stop(self) -> None:
+        self._abort.set()
+        with self._lock:
+            procs = list(self._procs.values())
+        for p in procs:
+            self._kill(p)
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen) -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+
 def _load_secrets(conf_dir: Path) -> dict[str, str]:
     f = conf_dir / "secrets.toml"
     if not f.exists():
         return {}
     try:
-        raw = tomllib.loads(f.read_text())
-    except tomllib.TOMLDecodeError:
+        import tomllib as _t
+        raw = _t.loads(f.read_text())
+    except Exception:
         return {}
     return {k: str(v) for k, v in raw.items() if isinstance(v, (str, int, float))}
 
@@ -56,7 +103,7 @@ def _node_cmd(node: Node) -> list[str]:
             cmd += ["--model", node.model]
         prompt = node.prompt or "Run your full cycle according to your instructions."
         return cmd + [prompt]
-    raise ValueError(f"node kind '{node.kind}' is not executable (M1: script/agent only)")
+    return []  # fork/join markers — not executed
 
 
 def _node_env(node: Node, run_dir: Path, run_id: str, sec: dict[str, str]) -> dict[str, str]:
@@ -76,10 +123,10 @@ def _node_env(node: Node, run_dir: Path, run_id: str, sec: dict[str, str]) -> di
 
 
 def _collect_produces(node: Node, run_dir: Path, emit: Emit) -> None:
-    """Copy declared `produces` paths into the run artifacts dir."""
     dest = run_dir / "artifacts" / node.id
     for rel in node.produces:
-        src = Path(os.path.expandvars(rel).replace("$QFLOW_RUN_DIR", str(run_dir))
+        src = Path(os.path.expandvars(rel)
+                   .replace("$QFLOW_RUN_DIR", str(run_dir))
                    .replace("$QFLOW_ARTIFACTS", str(run_dir / "artifacts" / node.id))).expanduser()
         if not src.is_absolute() and node.workdir:
             src = Path(node.workdir) / rel
@@ -101,151 +148,295 @@ def _status_json(run_dir: Path, payload: dict) -> None:
     tmp.replace(run_dir / "status.json")
 
 
-def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
-             emit: Emit = lambda e: None) -> dict[str, Any]:
-    """Execute a flow to completion. Returns a run summary dict."""
-    run_id = secrets.token_hex(6)
-    run_dir = runs_dir / run_id
-    (run_dir / "logs").mkdir(parents=True, exist_ok=True)
-    (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+class _Ctx:
+    """Per-run shared state — threads coordinate through this."""
 
-    spec_json = json.loads(json.dumps(_spec_snapshot(flow), default=str))
-    db.add_run(run_id, flow.id, flow.name, spec_json)
-    state: dict[str, Any] = {
-        "run_id": run_id, "flow_id": flow.id, "status": "running",
-        "nodes": {}, "started": time.time(),
-    }
-    _status_json(run_dir, state)
-    emit({"type": "run_start", "run_id": run_id, "flow": flow.id})
+    def __init__(self, flow: Flow, db: DB, run_id: str, run_dir: Path,
+                 conf_dir: Path, emit: Emit, handle: RunHandle,
+                 sizes: dict[str, float], overhead: float):
+        self.flow = flow
+        self.db = db
+        self.run_id = run_id
+        self.run_dir = run_dir
+        self.conf_dir = conf_dir
+        self.handle = handle
+        self.sizes = sizes
+        self.overhead = overhead
+        self.state: dict[str, Any] = {
+            "run_id": run_id, "flow_id": flow.id, "status": "running",
+            "nodes": {}, "started": time.time(),
+        }
+        self.secrets = _load_secrets(conf_dir)
+        self._emit_raw = emit
+        self._lock = threading.Lock()
+        self.run_failed = False
+        self.stop_reason = ""
 
-    # M1 gate: linear chains only
+    def emit(self, ev: dict) -> None:
+        with self._lock:
+            try:
+                self._emit_raw(ev)
+            except Exception:
+                pass
+
+    def mark(self, nid: str, **kw: Any) -> None:
+        with self._lock:
+            self.state["nodes"].setdefault(nid, {}).update(kw)
+            _status_json(self.run_dir, self.state)
+
+
+def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
+    """Execute one node to completion. Returns (status, exit_code)."""
+    nid, run_id = node.id, ctx.run_id
+    log_path = ctx.run_dir / "logs" / f"{nid}.log"
+    ctx.mark(nid, status="running", log=str(log_path))
+    ctx.db.node_status(run_id, nid, "running", log_path=str(log_path))
+    ctx.emit({"type": "node_start", "node": nid, "kind": node.kind})
+
+    cmd = _node_cmd(node)
+    cwd = node.workdir or str(ctx.run_dir)
+    env = _node_env(node, ctx.run_dir, run_id, ctx.secrets)
+    argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
+
+    t0, code, timed_out = time.time(), -1, False
     try:
-        levels = flow.levels()
-    except ValueError as e:
-        db.finish_run(run_id, "failed", str(e))
-        emit({"type": "run_done", "run_id": run_id, "status": "failed", "error": str(e)})
-        return {"run_id": run_id, "status": "failed", "error": str(e)}
-    forks = [n.id for n in flow.nodes.values() if n.kind in ("fork", "join")]
-    wide = [lv for lv in levels if len(lv) > 1]
-    if forks or wide:
-        err = ("flow has parallel structure (fork/join or multi-node levels) — "
-               "milestone 1 executes linear chains only; parallel lands in M2")
-        state["status"] = "failed"
-        state["error"] = err
-        _status_json(run_dir, state)
-        db.finish_run(run_id, "failed", err)
-        emit({"type": "run_done", "run_id": run_id, "status": "failed", "error": err})
-        return {"run_id": run_id, "status": "failed", "error": err}
-
-    order = [n for lv in levels for n in lv]
-    sec = _load_secrets(conf_dir)
-    failed = False
-
-    for nid in order:
-        node = flow.nodes[nid]
-        log_path = run_dir / "logs" / f"{nid}.log"
-        state["nodes"][nid] = {"status": "running", "log": str(log_path)}
-        _status_json(run_dir, state)
-        db.node_status(run_id, nid, "running", log_path=str(log_path))
-        emit({"type": "node_start", "node": nid, "kind": node.kind})
-
-        cmd = _node_cmd(node)
-        cwd = node.workdir or os.getcwd()
-        env = _node_env(node, run_dir, run_id, sec)
-        t0 = time.time()
-        code = -1
-        timed_out = False
-        try:
-            with open(log_path, "w") as log:
-                log.write(f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
-                log.write(f"# cwd={cwd} timeout={node.timeout_min}m\n\n")
+        with open(log_path, "w") as log:
+            log.write(f"$ {' '.join(shlex.quote(c) for c in argv)}\n")
+            log.write(f"# cwd={cwd} timeout={node.timeout_min}m sandboxed={sandboxed}\n\n")
+            log.flush()
+            proc = subprocess.Popen(
+                argv, cwd=cwd if not sandboxed else None, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, start_new_session=True,
+            )
+            ctx.handle.register(nid, proc)
+            assert proc.stdout is not None
+            deadline = t0 + node.timeout_min * 60
+            for line in proc.stdout:
+                log.write(line)
                 log.flush()
-                proc = subprocess.Popen(
-                    cmd, cwd=cwd, env=env,
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, bufsize=1, start_new_session=True,
-                )
-                assert proc.stdout is not None
-                deadline = t0 + node.timeout_min * 60
-                for line in proc.stdout:
-                    log.write(line)
-                    log.flush()
-                    emit({"type": "log", "node": nid, "line": line.rstrip("\n")})
-                # poll for exit with deadline
-                while True:
-                    code = proc.poll()
-                    if code is not None or time.time() > deadline:
-                        break
-                    time.sleep(0.1)
-                if code is None:
-                    timed_out = True
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        proc.wait(timeout=10)
-                    except Exception:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                        proc.wait()
-                    code = proc.returncode
-        except FileNotFoundError as e:
-            code = 127
-            with open(log_path, "a") as log:
-                log.write(f"\ncommand not found: {e}\n")
-        except Exception as e:  # noqa: BLE001 — record and mark failed
-            code = -1
-            with open(log_path, "a") as log:
-                log.write(f"\nexecutor error: {e}\n")
+                ctx.emit({"type": "log", "node": nid, "line": line.rstrip("\n")})
+            while True:
+                code = proc.poll()
+                if code is not None or time.time() > deadline or ctx.handle.aborted:
+                    break
+                time.sleep(0.1)
+            if code is None:
+                timed_out = not ctx.handle.aborted
+                RunHandle._kill(proc)
+                proc.wait()
+                code = proc.returncode
+            ctx.handle.unregister(nid)
+    except FileNotFoundError as e:
+        code = 127
+        with open(log_path, "a") as log:
+            log.write(f"\ncommand not found: {e}\n")
+    except Exception as e:  # noqa: BLE001
+        code = -1
+        with open(log_path, "a") as log:
+            log.write(f"\nexecutor error: {e}\n")
+        ctx.handle.unregister(nid)
 
-        dur = time.time() - t0
-        ok = code == 0 and not timed_out
-        status = "done" if ok else "failed"
-        detail: dict[str, Any] = {"cmd": cmd, "duration_s": round(dur, 1)}
-        if timed_out:
-            detail["error"] = f"timeout after {node.timeout_min}m"
-        state["nodes"][nid].update(status=status, exit_code=code,
-                                   duration_s=round(dur, 1))
-        _status_json(run_dir, state)
-        db.node_status(run_id, nid, status, exit_code=code,
+    dur = time.time() - t0
+    if ctx.handle.aborted:
+        status = "aborted"
+    else:
+        status = "done" if (code == 0 and not timed_out) else "failed"
+    detail: dict[str, Any] = {"cmd": cmd, "duration_s": round(dur, 1),
+                              "sandboxed": sandboxed}
+    if timed_out:
+        detail["error"] = f"timeout after {node.timeout_min}m"
+    ctx.mark(nid, status=status, exit_code=code, duration_s=round(dur, 1))
+    ctx.db.node_status(run_id, nid, status, exit_code=code,
                        log_path=str(log_path), detail=detail)
-        emit({"type": "node_end", "node": nid, "status": status,
+    ctx.emit({"type": "node_end", "node": nid, "status": status,
               "exit_code": code, "duration_s": round(dur, 1),
               "timeout": timed_out})
+    if status == "done":
+        try:
+            _collect_produces(node, ctx.run_dir, ctx.emit)
+        except Exception as e:  # noqa: BLE001
+            ctx.emit({"type": "warn", "node": nid, "msg": f"artifact collection: {e}"})
+    return status, code
 
-        if ok:
-            try:
-                _collect_produces(node, run_dir, emit)
-            except Exception as e:  # noqa: BLE001
-                emit({"type": "warn", "node": nid, "msg": f"artifact collection: {e}"})
+
+def _run_level(nids: list[str], ctx: _Ctx) -> None:
+    """Run one topo level — nodes concurrently; wait for all.
+
+    A node failing with on_fail=stop aborts the run (in-flight siblings are
+    reaped via the handle). on_fail=continue failures are absorbed.
+    """
+    results: dict[str, str] = {}
+    threads: list[threading.Thread] = []
+
+    def worker(nid: str) -> None:
+        node = ctx.flow.nodes[nid]
+        if node.kind == "fork" and node.branches:
+            # declared branches: the fork itself expands into chain threads
+            results[nid] = _run_fork(node, ctx)
+        elif node.kind in ("fork", "join"):
+            # edge-derived fork or join: a barrier/marker — its neighbors
+            # are level nodes already; mark done instantly
+            ctx.mark(nid, status="done")
+            ctx.db.node_status(ctx.run_id, nid, "done")
+            ctx.emit({"type": "node_end", "node": nid, "status": "done"})
+            results[nid] = "done"
         else:
-            if node.on_fail == "continue":
-                emit({"type": "warn", "node": nid,
-                      "msg": "failed but on_fail=continue — flow proceeds"})
-            else:
-                failed = True
-                for rest in order[order.index(nid) + 1:]:
-                    state["nodes"].setdefault(rest, {})["status"] = "skipped"
-                    db.node_status(run_id, rest, "skipped")
-                    emit({"type": "node_end", "node": rest, "status": "skipped"})
-                break
+            status, _ = _exec_node(node, ctx)
+            results[nid] = status
+            if status == "failed" and node.on_fail == "stop" and not ctx.handle.aborted:
+                ctx.handle.request_stop()  # stop = abort the run, reap siblings
 
-    final = "failed" if failed else "completed"
-    state["status"] = final
-    state["finished"] = time.time()
-    _status_json(run_dir, state)
-    db.finish_run(run_id, final)
-    emit({"type": "run_done", "run_id": run_id, "status": final})
-    return {"run_id": run_id, "status": final, "run_dir": str(run_dir)}
+    for nid in nids:
+        if ctx.handle.aborted:
+            ctx.mark(nid, status="skipped")
+            ctx.db.node_status(ctx.run_id, nid, "skipped")
+            ctx.emit({"type": "node_end", "node": nid, "status": "skipped"})
+            results[nid] = "skipped"
+            continue
+        t = threading.Thread(target=worker, args=(nid,), daemon=True)
+        threads.append(t)
+        t.start()
+    for t in threads:
+        t.join()
+
+    if ctx.handle.aborted:
+        ctx.stop_reason = ctx.stop_reason or "aborted"
+        return
+    for nid, st in results.items():
+        if st == "failed" and ctx.flow.nodes[nid].on_fail == "continue":
+            ctx.emit({"type": "warn", "node": nid,
+                      "msg": "failed but on_fail=continue — flow proceeds"})
+        elif st == "failed":
+            ctx.run_failed = True
+
+
+def _run_fork(fork: Node, ctx: _Ctx) -> str:
+    """Declared-branch fork: one thread per chain, chains sequential inside.
+    A chain aborts on a stop-failure; the fork fails if any chain aborted."""
+    nid = fork.id
+    ctx.mark(nid, status="running")
+    ctx.db.node_status(ctx.run_id, nid, "running")
+    chains = ctx.flow.resolve_branches(fork)
+    need = vram.fork_need_gb(ctx.flow, nid, ctx.sizes, ctx.overhead)
+    if need > 0:
+        ctx.emit({"type": "log", "node": nid,
+                  "line": f"fork needs ~{need:.1f} GB across {len(chains)} branches"})
+    chain_aborted: dict[int, bool] = {}
+
+    def branch_worker(i: int, chain: list[str]) -> None:
+        for bid in chain:
+            if ctx.handle.aborted:
+                ctx.mark(bid, status="skipped")
+                ctx.db.node_status(ctx.run_id, bid, "skipped")
+                continue
+            status, _ = _exec_node(ctx.flow.nodes[bid], ctx)
+            if status == "failed" and ctx.flow.nodes[bid].on_fail == "stop":
+                chain_aborted[i] = True
+                for rest in chain[chain.index(bid) + 1:]:
+                    ctx.mark(rest, status="skipped")
+                    ctx.db.node_status(ctx.run_id, rest, "skipped")
+                return
+            if status == "aborted":
+                chain_aborted[i] = True
+                return
+
+    threads = [threading.Thread(target=branch_worker, args=(i, ch), daemon=True)
+               for i, ch in enumerate(chains)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    failed = any(chain_aborted.values())
+    status = "failed" if failed and not ctx.handle.aborted else (
+        "aborted" if ctx.handle.aborted else "done")
+    ctx.mark(nid, status=status)
+    ctx.db.node_status(ctx.run_id, nid, status)
+    ctx.emit({"type": "node_end", "node": nid, "status": status})
+    return status
 
 
 def _spec_snapshot(flow: Flow) -> dict:
     return {
-        "id": flow.id,
-        "name": flow.name,
-        "vram_gb": flow.vram_gb,
-        "schedule": flow.schedule,
-        "on_fail": flow.on_fail,
+        "id": flow.id, "name": flow.name, "vram_gb": flow.vram_gb,
+        "schedule": flow.schedule, "on_fail": flow.on_fail,
         "edges": [list(e) for e in flow.edges],
         "nodes": [
             {k: v for k, v in vars(n).items() if v not in ("", [], {}, None)}
             for n in flow.nodes.values()
         ],
     }
+
+
+def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
+             emit: Emit = lambda e: None, handle: RunHandle | None = None,
+             ollama_url: str = "http://127.0.0.1:11434",
+             overhead: float = vram.DEFAULT_OVERHEAD) -> dict[str, Any]:
+    """Execute a flow to completion. Returns a run summary dict."""
+    run_id = secrets.token_hex(6)
+    handle = handle or RunHandle(run_id)
+    run_dir = runs_dir / run_id
+    (run_dir / "logs").mkdir(parents=True, exist_ok=True)
+    (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+
+    db.add_run(run_id, flow.id, flow.name, _spec_snapshot(flow))
+    sizes = vram.model_sizes(ollama_url) if any(
+        n.kind == "agent" for n in flow.nodes.values()) else {}
+    ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes, overhead)
+    _status_json(run_dir, ctx.state)
+    emit({"type": "run_start", "run_id": run_id, "flow": flow.id})
+
+    def finish(status: str, error: str | None = None) -> dict[str, Any]:
+        ctx.state["status"] = status
+        if error:
+            ctx.state["error"] = error
+        ctx.state["finished"] = time.time()
+        _status_json(run_dir, ctx.state)
+        db.finish_run(run_id, status, error)
+        emit({"type": "run_done", "run_id": run_id, "status": status, "error": error})
+        return {"run_id": run_id, "status": status, "run_dir": str(run_dir),
+                "error": error}
+
+    try:
+        levels = flow.levels()
+    except ValueError as e:
+        return finish("failed", str(e))
+
+    # design-time VRAM gate
+    vram_errors, vram_warns = vram.validate_flow(flow, sizes, overhead)
+    for w in vram_warns:
+        emit({"type": "warn", "node": "", "msg": w})
+    if vram_errors:
+        for e in vram_errors:
+            emit({"type": "warn", "node": "", "msg": e})
+        if flow.on_vram == "fail":
+            return finish("failed", "; ".join(vram_errors))
+
+    declared_members = flow.branch_nodes()
+    for level in levels:
+        if handle.aborted:
+            break
+        nids = [n for n in level if n not in declared_members]
+        if not nids:
+            continue
+        # runtime free-space check when the level is actually concurrent
+        agent_fps = [vram.node_footprint_gb(flow.nodes[n].model, sizes, overhead) or 0.0
+                     for n in nids if flow.nodes[n].kind == "agent" and flow.nodes[n].model]
+        if len(nids) > 1 and agent_fps:
+            free = vram.free_gb(ollama_url)
+            need = sum(agent_fps)
+            if free is not None and need > free:
+                msg = (f"level {nids} needs ~{need:.1f} GB but only {free:.1f} GB free")
+                emit({"type": "warn", "node": "", "msg": msg})
+                if flow.on_vram == "fail":
+                    return finish("failed", msg)
+        _run_level(nids, ctx)
+        if ctx.run_failed or handle.aborted:
+            break
+
+    if handle.aborted:
+        return finish("aborted", "stopped by kill-switch")
+    if ctx.run_failed:
+        return finish("failed", "a node failed (on_fail=stop)")
+    return finish("completed")
