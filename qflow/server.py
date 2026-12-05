@@ -34,7 +34,8 @@ WEB = Path(__file__).parent / "web"
 
 
 class FlowBody(BaseModel):
-    yaml: str
+    yaml: str | None = None
+    flow: dict | None = None  # canvas posts the spec object; we serialize to YAML
 
 
 class PullBody(BaseModel):
@@ -171,9 +172,16 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.put("/api/flows/{fid}")
     def flow_save(fid: str, body: FlowBody):
+        import yaml as _yaml
+        if body.flow is not None:
+            text = _yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
+        elif body.yaml:
+            text = body.yaml
+        else:
+            return JSONResponse({"error": "send {yaml} or {flow}"}, 400)
         tmp = cfg.flows_dir / f".{fid}.tmp.yaml"
         cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(body.yaml)
+        tmp.write_text(text)
         r = spec.load(tmp)
         if not r.ok:
             tmp.unlink(missing_ok=True)
@@ -195,9 +203,12 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/api/flows/validate")
     def flow_validate(body: FlowBody):
+        import yaml as _yaml
+        text = (_yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
+                if body.flow is not None else (body.yaml or ""))
         tmp = cfg.flows_dir / ".validate-tmp.yaml"
         cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(body.yaml)
+        tmp.write_text(text)
         r = spec.load(tmp)
         tmp.unlink(missing_ok=True)
         return {"ok": r.ok, "errors": r.errors, "warnings": r.warnings}

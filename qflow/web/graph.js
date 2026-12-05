@@ -1,0 +1,372 @@
+// QuantFlow graph — model + SVG renderer + pointer interactions.
+// Vanilla: one <svg>, one <g> viewport, Pointer Events for mouse+touch.
+// Model (nodes/edges/view) is pure data; renderer is replaceable.
+
+const NODE_W = 176, NODE_H = 58, BAR_W = 220, BAR_H = 16, TERM_R = 13;
+
+export class Graph {
+  constructor(svg, opts = {}) {
+    this.svg = svg;
+    this.editable = opts.editable !== false;
+    this.onSelect = opts.onSelect || (() => {});
+    this.onChange = opts.onChange || (() => {});
+    this.nodes = new Map();   // id -> {id,kind,x,y,w,h,props}
+    this.edges = [];          // [{a,b}]
+    this.view = { tx: 60, ty: 60, s: 1 };
+    this.state = {};          // node_id -> run status (run view)
+    this.sel = null;          // {type:'node'|'edge', ...}
+    this._pointers = new Map();
+    this._mode = null;
+    this._pinch = null;
+    this._build();
+    this._bind();
+  }
+
+  // ---------------- model ----------------
+  addNode(id, kind, x, y, props = {}) {
+    const dims = kind === 'fork' || kind === 'join'
+      ? { w: BAR_W, h: BAR_H }
+      : (kind === 'start' || kind === 'end' ? { w: TERM_R * 2, h: TERM_R * 2 }
+        : { w: NODE_W, h: NODE_H });
+    const n = { id, kind, x, y, ...dims, props };
+    this.nodes.set(id, n);
+    this.render();
+    this.onChange();
+    return n;
+  }
+  moveNode(id, x, y) { const n = this.nodes.get(id); if (n) { n.x = x; n.y = y; this.render(); } }
+  removeNode(id) {
+    this.edges = this.edges.filter(e => e.a !== id && e.b !== id);
+    this.nodes.delete(id);
+    this.render(); this.onChange();
+  }
+  addEdge(a, b) {
+    if (a === b || this.edges.some(e => e.a === a && e.b === b)) return false;
+    this.edges.push({ a, b });
+    this.render(); this.onChange();
+    return true;
+  }
+  removeEdge(a, b) {
+    this.edges = this.edges.filter(e => !(e.a === a && e.b === b));
+    this.render(); this.onChange();
+  }
+  setNodeState(id, st) { this.state[id] = st; this.render(); }
+  clearState() { this.state = {}; this.render(); }
+
+  // ---------------- spec <-> graph ----------------
+  loadSpec(f) {
+    this.nodes.clear(); this.edges = [];
+    for (const n of f.nodes || []) {
+      this.addNodeSilent(n.id, n.kind, n.x, n.y, { ...n });
+    }
+    let hasStart = false, hasEnd = false;
+    for (const [a, b] of f.edges || []) {
+      let ea = a, eb = b;
+      if (a === 'start') { hasStart = true; ea = '__start'; }
+      if (b === 'end') { hasEnd = true; eb = '__end'; }
+      this.edges.push({ a: ea, b: eb });
+    }
+    if (hasStart || !this.edges.length) this.addNodeSilent('__start', 'start', 40, 40);
+    if (hasEnd) this.addNodeSilent('__end', 'end', 0, 0);
+    if (![...this.nodes.values()].some(n => n.x || n.y)) this.autoLayout();
+    this.render();
+  }
+  addNodeSilent(id, kind, x, y, props = {}) {
+    const dims = kind === 'fork' || kind === 'join'
+      ? { w: BAR_W, h: BAR_H }
+      : (kind === 'start' || kind === 'end' ? { w: TERM_R * 2, h: TERM_R * 2 }
+        : { w: NODE_W, h: NODE_H });
+    this.nodes.set(id, { id, kind, x: x || 0, y: y || 0, ...dims, props });
+  }
+  toSpec() {
+    const edges = this.edges.map(({ a, b }) => [
+      a === '__start' ? 'start' : a, b === '__end' ? 'end' : b]);
+    return {
+      nodes: [...this.nodes.values()]
+        .filter(n => n.kind !== 'start' && n.kind !== 'end')
+        .map(n => ({ ...n.props, id: n.id, kind: n.kind, x: Math.round(n.x), y: Math.round(n.y) })),
+      edges,
+    };
+  }
+  autoLayout() {
+    // Kahn levels → columns; stable order by id
+    const ids = [...this.nodes.keys()];
+    const succ = {}, indeg = {};
+    ids.forEach(i => { succ[i] = []; indeg[i] = 0; });
+    this.edges.forEach(({ a, b }) => {
+      if (succ[a]) { succ[a].push(b); indeg[b] = (indeg[b] || 0) + 1; }
+    });
+    let ready = ids.filter(i => !indeg[i]);
+    const levelOf = {};
+    let lv = 0;
+    while (ready.length) {
+      const next = [];
+      for (const i of ready) { levelOf[i] = lv; for (const m of succ[i]) { if (--indeg[m] === 0) next.push(m); } }
+      ready = next; lv++;
+    }
+    const rows = {};
+    for (const n of this.nodes.values()) {
+      const l = levelOf[n.id] ?? 0;
+      const r = rows[l] = (rows[l] || 0) + 1;
+      n.x = 80 + l * 250;
+      n.y = 60 + (r - 1) * 110;
+    }
+    this.fitView();
+  }
+  fitView() {
+    if (!this.nodes.size) return;
+    const xs = [...this.nodes.values()].map(n => n.x), ys = [...this.nodes.values()].map(n => n.y);
+    const x0 = Math.min(...xs) - 60, y0 = Math.min(...ys) - 60;
+    const x1 = Math.max(...xs.map((x, i) => x + [...this.nodes.values()][i].w)) + 60;
+    const y1 = Math.max(...ys.map((y, i) => y + [...this.nodes.values()][i].h)) + 60;
+    const r = this.svg.getBoundingClientRect();
+    const s = Math.min(1.2, r.width / (x1 - x0), r.height / (y1 - y0));
+    this.view = { s, tx: (r.width - (x1 - x0) * s) / 2 - x0 * s, ty: (r.height - (y1 - y0) * s) / 2 - y0 * s };
+    this.render();
+  }
+
+  // ---------------- geometry ----------------
+  socketPos(n, which) {
+    return which === 'in'
+      ? { x: n.x, y: n.y + n.h / 2 }
+      : { x: n.x + n.w, y: n.y + n.h / 2 };
+  }
+  _evPos(ev) {
+    const r = this.svg.getBoundingClientRect();
+    return {
+      x: (ev.clientX - r.left - this.view.tx) / this.view.s,
+      y: (ev.clientY - r.top - this.view.ty) / this.view.s };
+  }
+
+  // ---------------- render ----------------
+  _build() {
+    const NS = 'http://www.w3.org/2000/svg';
+    this.svg.innerHTML = '';
+    const defs = document.createElementNS(NS, 'defs');
+    defs.innerHTML = `
+      <pattern id="qf-dots" width="28" height="28" patternUnits="userSpaceOnUse">
+        <circle cx="1.4" cy="1.4" r="1.4" fill="var(--grid-dot)"/>
+      </pattern>`;
+    this.svg.appendChild(defs);
+    this._bg = document.createElementNS(NS, 'rect');
+    this._bg.setAttribute('class', 'gridbg');
+    this._bg.setAttribute('fill', 'url(#qf-dots)');
+    this._bg.setAttribute('x', '-50000'); this._bg.setAttribute('y', '-50000');
+    this._bg.setAttribute('width', '100000'); this._bg.setAttribute('height', '100000');
+    this.svg.appendChild(this._bg);
+    this._vp = document.createElementNS(NS, 'g');
+    this.svg.appendChild(this._vp);
+    this._edgeG = document.createElementNS(NS, 'g');
+    this._nodeG = document.createElementNS(NS, 'g');
+    this._tempG = document.createElementNS(NS, 'g');
+    this._vp.append(this._edgeG, this._nodeG, this._tempG);
+  }
+  render() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const { tx, ty, s } = this.view;
+    this._vp.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
+    this._bg.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
+
+    // edges
+    this._edgeG.innerHTML = '';
+    for (const e of this.edges) {
+      const na = this.nodes.get(e.a), nb = this.nodes.get(e.b);
+      if (!na || !nb) continue;
+      const p = this._edgePath(na, nb);
+      const hit = document.createElementNS(NS, 'path');
+      hit.setAttribute('d', p); hit.setAttribute('class', 'edge-hit');
+      hit.dataset.a = e.a; hit.dataset.b = e.b;
+      const el = document.createElementNS(NS, 'path');
+      el.setAttribute('d', p);
+      const stB = this.state[e.b];
+      let cls = 'edge';
+      if (this.sel?.type === 'edge' && this.sel.a === e.a && this.sel.b === e.b) cls += ' hot';
+      else if (stB === 'running') cls += ' active';
+      else if (stB === 'done') cls += ' done';
+      else if (stB === 'failed') cls += ' fail';
+      el.setAttribute('class', cls);
+      this._edgeG.append(hit, el);
+    }
+
+    // nodes
+    this._nodeG.innerHTML = '';
+    for (const n of this.nodes.values()) {
+      const g = document.createElementNS(NS, 'g');
+      const st = this.state[n.id];
+      const sel = this.sel?.type === 'node' && this.sel.id === n.id;
+      g.setAttribute('class', `node ${n.kind}${st ? ' ' + st : ''}${sel ? ' sel' : ''}`);
+      g.setAttribute('transform', `translate(${n.x},${n.y})`);
+      g.dataset.id = n.id;
+
+      if (n.kind === 'start' || n.kind === 'end') {
+        g.innerHTML = `<circle class="body" cx="${n.w / 2}" cy="${n.h / 2}" r="${TERM_R}" ${n.kind === 'end' ? 'stroke-width="3"' : 'fill="var(--accent)" stroke="var(--line)"'}/>` +
+          (n.kind === 'end' ? `<circle cx="${n.w / 2}" cy="${n.h / 2}" r="${TERM_R - 5}" fill="var(--accent)"/>` : '');
+      } else if (n.kind === 'fork' || n.kind === 'join') {
+        g.innerHTML = `
+          <rect class="body" width="${n.w}" height="${n.h}" rx="4"/>
+          <text class="fork-label" x="${n.w / 2}" y="${n.h + 14}" text-anchor="middle">${n.kind}${n.kind === 'fork' ? ' ▸▸▸' : ' ▸▸▮'}</text>`;
+      } else {
+        const title = n.props?.name || n.id;
+        const sub = n.kind === 'agent'
+          ? (n.props?.model || 'no model').replace('ollama/', '')
+          : (n.props?.run || 'script').split('\n')[0].slice(0, 26);
+        g.innerHTML = `
+          <rect class="body" width="${n.w}" height="${n.h}" rx="10"/>
+          <rect width="${n.w}" height="16" rx="10" fill="#ffffff08"/>
+          <text class="hdr" x="10" y="12">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>
+          <text class="title" x="10" y="32">${esc(title)}</text>
+          <text class="sub" x="10" y="48">${esc(sub)}</text>`;
+      }
+      // sockets
+      if (n.kind !== 'start') {
+        const c = document.createElementNS(NS, 'circle');
+        c.setAttribute('class', 'socket in'); c.setAttribute('cx', 0); c.setAttribute('cy', n.h / 2);
+        c.dataset.node = n.id; c.dataset.which = 'in';
+        g.appendChild(c);
+      }
+      if (n.kind !== 'end' && n.kind !== 'join') {
+        const c = document.createElementNS(NS, 'circle');
+        c.setAttribute('class', 'socket out'); c.setAttribute('cx', n.w); c.setAttribute('cy', n.h / 2);
+        c.dataset.node = n.id; c.dataset.which = 'out';
+        g.appendChild(c);
+      }
+      if (n.kind === 'join') {  // join also fans back out? no — terminal of region; allow out for chaining
+        const c = document.createElementNS(NS, 'circle');
+        c.setAttribute('class', 'socket out'); c.setAttribute('cx', n.w); c.setAttribute('cy', n.h / 2);
+        c.dataset.node = n.id; c.dataset.which = 'out';
+        g.appendChild(c);
+      }
+      this._nodeG.appendChild(g);
+    }
+    this._drawMinimap();
+  }
+  _edgePath(na, nb) {
+    const p0 = this.socketPos(na, 'out'), p1 = this.socketPos(nb, 'in');
+    const dx = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
+    return `M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y}, ${p1.x - dx} ${p1.y}, ${p1.x} ${p1.y}`;
+  }
+  _drawMinimap() {
+    const mm = document.getElementById('minimap');
+    if (!mm) return;
+    if (!this.nodes.size) { mm.innerHTML = ''; return; }
+    const xs = [...this.nodes.values()].map(n => n.x), ys = [...this.nodes.values()].map(n => n.y);
+    const x0 = Math.min(...xs) - 40, y0 = Math.min(...ys) - 40;
+    const x1 = Math.max(...xs) + 220, y1 = Math.max(...ys) + 100;
+    const W = 150, H = Math.max(60, W * (y1 - y0) / (x1 - x0));
+    const sc = W / (x1 - x0);
+    mm.setAttribute('width', W); mm.setAttribute('height', H);
+    mm.innerHTML = [...this.nodes.values()].map(n =>
+      `<rect x="${(n.x - x0) * sc}" y="${(n.y - y0) * sc}" width="${Math.max(4, n.w * sc)}" height="${Math.max(3, n.h * sc)}" rx="2" fill="var(--dim)" opacity=".8"/>`).join('');
+  }
+
+  // ---------------- interactions ----------------
+  _bind() {
+    const svg = this.svg;
+    svg.addEventListener('pointerdown', e => this._down(e));
+    svg.addEventListener('pointermove', e => this._move(e));
+    svg.addEventListener('pointerup', e => this._up(e));
+    svg.addEventListener('pointercancel', e => this._up(e));
+    svg.addEventListener('wheel', e => this._wheel(e), { passive: false });
+    svg.addEventListener('contextmenu', e => e.preventDefault());
+  }
+  _down(ev) {
+    this.svg.setPointerCapture(ev.pointerId);
+    this._pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    const t = ev.target;
+    const sock = t.closest?.('.socket');
+    const nodeEl = t.closest?.('.node');
+    const edgeHit = t.closest?.('.edge-hit');
+
+    if (this._pointers.size === 2) {   // second finger → pinch
+      const [p1, p2] = [...this._pointers.values()];
+      this._pinch = { d: Math.hypot(p1.x - p2.x, p1.y - p2.y), s: this.view.s };
+      this._mode = 'pinch';
+      return;
+    }
+    if (sock && this.editable && sock.dataset.which === 'out') {
+      this._mode = 'connect';
+      this._from = sock.dataset.node;
+      return;
+    }
+    if (nodeEl) {
+      const id = nodeEl.dataset.id;
+      if (this.editable) {
+        this._mode = 'drag';
+        const n = this.nodes.get(id);
+        const p = this._evPos(ev);
+        this._drag = { id, dx: p.x - n.x, dy: p.y - n.y };
+      }
+      this.sel = { type: 'node', id };
+      this.onSelect(this.sel);
+      this.render();
+      return;
+    }
+    if (edgeHit) {
+      this.sel = { type: 'edge', a: edgeHit.dataset.a, b: edgeHit.dataset.b };
+      this.onSelect(this.sel);
+      this.render();
+      return;
+    }
+    this._mode = 'pan';
+    this._pan = { x: ev.clientX, y: ev.clientY, tx: this.view.tx, ty: this.view.ty };
+    if (this.sel) { this.sel = null; this.onSelect(null); this.render(); }
+  }
+  _move(ev) {
+    if (!this._pointers.has(ev.pointerId)) return;
+    this._pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+    if (this._mode === 'pinch' && this._pinch) {
+      const [p1, p2] = [...this._pointers.values()];
+      const d = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+      const ns = Math.max(0.25, Math.min(2.5, this._pinch.s * d / (this._pinch.d || 1)));
+      const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+      const r = this.svg.getBoundingClientRect();
+      const wx = (mid.x - r.left - this.view.tx) / this.view.s;
+      const wy = (mid.y - r.top - this.view.ty) / this.view.s;
+      this.view.s = ns;
+      this.view.tx = mid.x - r.left - wx * ns;
+      this.view.ty = mid.y - r.top - wy * ns;
+      this.render();
+      return;
+    }
+    if (this._mode === 'pan') {
+      this.view.tx = this._pan.tx + ev.clientX - this._pan.x;
+      this.view.ty = this._pan.ty + ev.clientY - this._pan.y;
+      this.render();
+    } else if (this._mode === 'drag' && this._drag) {
+      const p = this._evPos(ev);
+      this.moveNode(this._drag.id, p.x - this._drag.dx, p.y - this._drag.dy);
+    } else if (this._mode === 'connect') {
+      const n = this.nodes.get(this._from);
+      const p0 = this.socketPos(n, 'out'), p1 = this._evPos(ev);
+      const dx = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
+      this._tempG.innerHTML = `<path class="temp-edge" d="M ${p0.x} ${p0.y} C ${p0.x + dx} ${p0.y}, ${p1.x - dx} ${p1.y}, ${p1.x} ${p1.y}"/>`;
+    }
+  }
+  _up(ev) {
+    this._pointers.delete(ev.pointerId);
+    if (this._mode === 'connect') {
+      const t = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.socket.in');
+      if (t && this._from !== t.dataset.node) this.addEdge(this._from, t.dataset.node);
+      this._tempG.innerHTML = '';
+    }
+    if (this._mode === 'drag') this.onChange();
+    this._mode = null; this._drag = null; this._from = null;
+    if (this._pointers.size < 2) this._pinch = null;
+  }
+  _wheel(ev) {
+    ev.preventDefault();
+    const r = this.svg.getBoundingClientRect();
+    const wx = (ev.clientX - r.left - this.view.tx) / this.view.s;
+    const wy = (ev.clientY - r.top - this.view.ty) / this.view.s;
+    const ns = Math.max(0.25, Math.min(2.5, this.view.s * (ev.deltaY > 0 ? 0.9 : 1.11)));
+    this.view.s = ns;
+    this.view.tx = ev.clientX - r.left - wx * ns;
+    this.view.ty = ev.clientY - r.top - wy * ns;
+    this.render();
+  }
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}

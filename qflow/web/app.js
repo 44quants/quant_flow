@@ -1,0 +1,374 @@
+// QuantFlow SPA — router, flows, editor, live runs, schedule.
+import { Graph } from '/static/graph.js';
+
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+
+const api = {
+  async get(p) { const r = await fetch(p); return r.json(); },
+  async send(p, method, body) {
+    const r = await fetch(p, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, data: await r.json().catch(() => ({})) };
+  },
+  post(p, b) { return this.send(p, 'POST', b); },
+  put(p, b) { return this.send(p, 'PUT', b); },
+  del(p) { return this.send(p, 'DELETE'); },
+};
+
+let models = [];
+let vramState = {};
+
+// ---------------------------------------------------------------- SSE
+function subscribe(onEv) {
+  const es = new EventSource('/api/events');
+  es.onmessage = m => onEv(JSON.parse(m.data));
+  return es;
+}
+
+// ---------------------------------------------------------------- shell
+function setNav(key) {
+  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
+}
+
+async function refreshVram() {
+  vramState = await api.get('/api/vram');
+  const v = $('#vram');
+  if (!vramState.total_gb) { v.textContent = 'vram n/a'; return; }
+  const used = vramState.total_gb - (vramState.free_gb ?? 0);
+  const pct = Math.round(100 * used / vramState.total_gb);
+  v.innerHTML = `vram <b>${used.toFixed(0)}</b>/${vramState.total_gb.toFixed(0)} GB <span class="meter"><i style="width:${pct}%"></i></span>`;
+}
+
+// ---------------------------------------------------------------- screens
+async function viewFlows() {
+  setNav('flows');
+  const { flows } = await api.get('/api/flows');
+  const page = $('#page');
+  page.innerHTML = `<div class="screen"><h1>Flows</h1><div class="flow-cards" id="cards"></div>
+    <div style="margin-top:16px"><button class="primary" id="newflow">+ new flow</button></div></div>`;
+  const cards = $('#cards');
+  for (const f of flows) {
+    const c = el('div', 'fcard');
+    c.innerHTML = `<h3>${esc(f.name || f.id)}</h3>
+      <div class="meta">${f.id} · ${f.n_nodes ?? '?'} nodes ${f.builtin ? '· builtin' : ''}</div>
+      <div class="kinds">${(f.kinds || []).map(k => `<span>${k}</span>`).join('')}</div>
+      ${f.schedule ? `<div class="sched">⏱ ${f.schedule}</div>` : ''}
+      ${f.errors?.length ? `<div class="err">${f.errors.length} error(s)</div>` : ''}
+      <div class="row">
+        <button data-act="edit">open</button>
+        ${f.errors?.length ? '' : '<button class="primary" data-act="run">▶ run</button>'}
+        ${f.builtin ? '' : '<button class="danger" data-act="del">delete</button>'}
+      </div>`;
+    c.onclick = async ev => {
+      const act = ev.target.dataset?.act;
+      if (act === 'edit') location.hash = `#/flow/${f.id}`;
+      if (act === 'run') { await api.post(`/api/flows/${f.id}/run`); location.hash = '#/runs'; }
+      if (act === 'del' && confirm(`delete flow ${f.id}?`)) { await api.del(`/api/flows/${f.id}`); viewFlows(); }
+    };
+    cards.appendChild(c);
+  }
+  $('#newflow').onclick = async () => {
+    const id = prompt('flow id (slug):');
+    if (!id) return;
+    const flow = { id, name: id, nodes: [], edges: [] };
+    const r = await api.put(`/api/flows/${id}`, { flow });
+    if (r.data.ok) location.hash = `#/flow/${id}`;
+    else alert((r.data.errors || ['save failed']).join('\n'));
+  };
+}
+
+async function viewRuns() {
+  setNav('runs');
+  const page = $('#page');
+  page.innerHTML = `<div class="screen"><h1>Runs</h1><div id="rwrap"></div></div>`;
+  const paint = async () => {
+    const { runs, active } = await api.get('/api/runs');
+    const w = $('#rwrap');
+    if (!runs.length) { w.innerHTML = '<p class="muted">no runs yet</p>'; return; }
+    w.innerHTML = `<table class="rtable"><tr><th>run</th><th>flow</th><th>status</th><th>started</th><th>finished</th><th></th></tr>
+      ${runs.map(r => `<tr>
+        <td><a href="#/run/${r.id}">${r.id.slice(0, 12)}</a></td>
+        <td>${r.flow_id}</td>
+        <td><span class="st ${r.status}">${r.status}</span></td>
+        <td>${r.created_at.slice(0, 19).replace('T', ' ')}</td>
+        <td>${(r.finished_at || '—').slice(0, 19).replace('T', ' ')}</td>
+        <td>${active.includes(r.id) ? `<button class="danger" data-stop="${r.id}">■ stop</button>` : ''}</td>
+      </tr>`).join('')}</table>`;
+    w.querySelectorAll('[data-stop]').forEach(b => b.onclick = async () => {
+      await api.post(`/api/runs/${b.dataset.stop}/stop`); paint();
+    });
+  };
+  await paint();
+  const es = subscribe(ev => { if (ev.type?.startsWith('run_') || ev.type === 'node_end') paint(); });
+  return () => es.close();
+}
+
+async function viewRun(id) {
+  setNav('runs');
+  const page = $('#page');
+  page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div></div>`;
+  const g = new Graph($('#canvas'), { editable: false, onSelect: sel => sel?.type === 'node' && showLog(sel.id) });
+  let flowSpec = null, runMeta = null;
+
+  async function load() {
+    const d = await api.get(`/api/runs/${id}`);
+    runMeta = d.run;
+    if (!flowSpec) {
+      const spec = JSON.parse(d.run.spec_json || '{}');
+      flowSpec = spec;
+      g.loadSpec({ nodes: spec.nodes || [], edges: spec.edges || [] });
+    }
+    const states = d.status?.nodes || {};
+    for (const [nid, ns] of Object.entries(states)) g.setNodeState(nid, ns.status);
+    $('#runlog').innerHTML = `<div class="loghdr">run <b>${id}</b> · ${d.run.flow_id} · <span class="st ${d.run.status}">${d.run.status}</span></div>` +
+      `<div class="muted">tap a node for its log</div>`;
+  }
+  async function showLog(nid) {
+    const r = await api.get(`/api/runs/${id}/logs/${nid}`);
+    $('#runlog').innerHTML = `<div class="loghdr">log · <b>${nid}</b></div>` + esc(r.log || '(no log)');
+  }
+  await load();
+  const es = subscribe(ev => {
+    if (ev.run_id && ev.run_id !== id) return;
+    if (ev.type === 'node_start') g.setNodeState(ev.node, 'running');
+    if (ev.type === 'node_end') g.setNodeState(ev.node, ev.status);
+    if (ev.type === 'log' && g.sel?.id === ev.node) {
+      const lg = $('#runlog'); lg.append(esc(ev.line) + '\n'); lg.scrollTop = lg.scrollHeight;
+    }
+    if (ev.type === 'run_done') load();
+  });
+  return () => es.close();
+}
+
+async function viewSchedule() {
+  setNav('schedule');
+  const { schedules } = await api.get('/api/schedules');
+  $('#page').innerHTML = `<div class="screen"><h1>Schedule</h1>
+    ${schedules.length ? `<table class="rtable sched-table"><tr><th>flow</th><th>cron</th><th>next fire</th></tr>
+      ${schedules.map(s => `<tr><td>${s.flow}</td><td class="cron">${s.schedule}</td><td>${(s.next_fire || '—').slice(0, 19).replace('T', ' ')}</td></tr>`).join('')}</table>`
+      : '<p class="muted">no scheduled flows — add <code>schedule: "0 7 * * *"</code> to a flow spec</p>'}</div>`;
+}
+
+// ---------------------------------------------------------------- editor
+async function viewEditor(fid) {
+  setNav('flows');
+  const d = await api.get(`/api/flows/${fid}`);
+  if (!d.flow) { $('#page').innerHTML = `<div class="screen"><h1>${fid}</h1><p class="err">${(d.errors || ['not found']).join('<br>')}</p></div>`; return; }
+  const flow = d.flow;
+
+  $('#page').innerHTML = `
+    <div id="editor">
+      <aside id="palette">
+        <h4>quants</h4><div id="pal-models"></div>
+        <h4>nodes</h4>
+        <div class="pal-item" data-new="script">≡ script<div class="sub">shell command</div></div>
+        <div class="pal-item" data-new="fork">▬ fork<div class="sub">fan out</div></div>
+        <div class="pal-item" data-new="join">▬ join<div class="sub">reconverge</div></div>
+        <h4>flow</h4>
+        <div id="flow-props"></div>
+      </aside>
+      <div id="canvas-wrap">
+        <svg id="canvas"></svg><svg id="minimap"></svg>
+        <div id="toolbar">
+          <button class="primary" id="save">save</button>
+          <button id="run">▶ run</button>
+          <span class="status" id="vstatus">${d.errors?.length ? 'invalid' : 'ok'}</span>
+        </div>
+      </div>
+      <aside id="props"><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
+    </div>`;
+
+  const g = new Graph($('#canvas'), {
+    onSelect: sel => paintProps(sel),
+    onChange: () => { $('#vstatus').textContent = 'modified'; },
+  });
+  g.loadSpec(flow);
+  g.fitView();
+  paintFlowProps(flow);
+  paintPalette();
+
+  let uid = 0;
+  function paintPalette() {
+    const pm = $('#pal-models');
+    pm.innerHTML = models.length ? '' : '<div class="muted" style="font-size:11px">ollama unreachable</div>';
+    for (const m of models) {
+      const it = el('div', 'pal-item');
+      it.dataset.new = 'agent';
+      it.dataset.model = m.name;
+      it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb}G</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
+      pm.appendChild(it);
+    }
+    document.querySelectorAll('.pal-item').forEach(item => {
+      item.addEventListener('pointerdown', ev => {
+        ev.preventDefault();
+        const ghost = item.cloneNode(true);
+        ghost.style.cssText = 'position:fixed;z-index:99;opacity:.7;pointer-events:none;width:190px';
+        document.body.appendChild(ghost);
+        const move = e2 => { ghost.style.left = e2.clientX - 95 + 'px'; ghost.style.top = e2.clientY - 18 + 'px'; };
+        move(ev);
+        const up = e2 => {
+          ghost.remove();
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+          const r = $('#canvas').getBoundingClientRect();
+          if (e2.clientX < r.left || e2.clientX > r.right || e2.clientY < r.top || e2.clientY > r.bottom) return;
+          const p = { x: (e2.clientX - r.left - g.view.tx) / g.view.s - 88, y: (e2.clientY - r.top - g.view.ty) / g.view.s - 29 };
+          const kind = item.dataset.new;
+          const id = `${kind === 'agent' ? 'quant' : kind}-${++uid}${Date.now() % 1000}`;
+          g.addNode(id, kind, Math.round(p.x), Math.round(p.y),
+            kind === 'agent' ? { model: item.dataset.model, prompt: '' } :
+            kind === 'script' ? { run: 'echo hello' } : {});
+          g.sel = { type: 'node', id }; paintProps(g.sel); g.render();
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+      });
+    });
+  }
+
+  function paintFlowProps(f) {
+    $('#flow-props').innerHTML = `
+      <div class="field"><label>name</label><input id="f-name" value="${esc(f.name)}"></div>
+      <div class="field"><label>vram_gb (0=auto)</label><input id="f-vram" type="number" value="${f.vram_gb || ''}" placeholder="auto"></div>
+      <div class="field"><label>schedule (cron)</label><input id="f-sched" value="${esc(f.schedule || '')}" placeholder="0 7 * * *"></div>
+      <div class="field"><label>on_fail</label><select id="f-onfail"><option>stop</option><option ${f.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></div>`;
+  }
+
+  function paintProps(sel) {
+    const pb = $('#pbody');
+    if (!sel) { pb.innerHTML = '<span class="muted">select a node or an edge</span>'; return; }
+    if (sel.type === 'edge') {
+      pb.innerHTML = `<div class="field"><label>edge</label><div>${sel.a} → ${sel.b}</div></div>
+        <div class="actions"><button class="danger" id="del-edge">delete edge</button></div>`;
+      $('#del-edge').onclick = () => { g.removeEdge(sel.a, sel.b); g.sel = null; g.render(); paintProps(null); };
+      return;
+    }
+    const n = g.nodes.get(sel.id);
+    if (!n) { paintProps(null); return; }
+    const p = n.props;
+    if (n.kind === 'start' || n.kind === 'end') { pb.innerHTML = `<span class="muted">terminal ${n.kind}</span>`; return; }
+    if (n.kind === 'fork' || n.kind === 'join') {
+      pb.innerHTML = `<div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
+        <div class="field"><label>note</label><input id="p-note" value="${esc(p.note || '')}"></div>
+        <div class="actions"><button class="danger" id="del-node">delete</button></div>`;
+      bindProps(n, ['id', 'note']);
+      return;
+    }
+    pb.innerHTML = `
+      <div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
+      ${n.kind === 'agent' ? `
+        <div class="field"><label>model</label><select id="p-model">
+          ${models.map(m => `<option ${m.name === p.model ? 'selected' : ''}>${m.name}</option>`).join('')}
+          <option value="">— pick —</option></select></div>
+        <div class="field"><label>agent (persona)</label><input id="p-agent" value="${esc(p.agent || '')}"></div>
+        <div class="field"><label>prompt</label><textarea id="p-prompt" rows="4">${esc(p.prompt || '')}</textarea></div>`
+      : `<div class="field"><label>run</label><textarea id="p-run" rows="4">${esc(p.run || '')}</textarea></div>`}
+      <div class="field"><label>workdir</label><input id="p-workdir" value="${esc(p.workdir || '')}"></div>
+      <div class="field"><label>timeout (min)</label><input id="p-timeout" type="number" step="0.5" value="${p.timeout_min ?? 30}"></div>
+      <div class="field"><label>on_fail</label><select id="p-onfail">
+        <option ${p.on_fail !== 'continue' ? 'selected' : ''}>stop</option>
+        <option ${p.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></div>
+      <div class="field"><label>produces (comma)</label><input id="p-produces" value="${esc((p.produces || []).join(', '))}"></div>
+      <div class="field"><label>sandbox</label><div class="chips">
+        <span class="chip ${p.sandbox?.net === 'full' ? 'on' : ''}" data-sb="net">net: full</span>
+        <span class="chip ${p.sandbox?.open ? 'on' : ''}" data-sb="open">open (unsafe)</span>
+      </div></div>
+      <div class="field"><label>write paths (comma)</label><input id="p-sbwrite" value="${esc((p.sandbox?.write || []).join(', '))}"></div>
+      <div class="field"><label>env names (comma)</label><input id="p-sbenv" value="${esc((p.sandbox?.env || []).join(', '))}"></div>
+      <div class="actions"><button class="danger" id="del-node">delete</button></div>`;
+
+    const apply = () => {
+      const np = n.props;
+      np.run = $('#p-run')?.value ?? np.run;
+      if (n.kind === 'agent') {
+        np.model = $('#p-model')?.value || np.model;
+        np.agent = $('#p-agent')?.value || '';
+        np.prompt = $('#p-prompt')?.value || '';
+      }
+      np.workdir = $('#p-workdir').value;
+      np.timeout_min = parseFloat($('#p-timeout').value) || 30;
+      np.on_fail = $('#p-onfail').value;
+      np.produces = $('#p-produces').value.split(',').map(s => s.trim()).filter(Boolean);
+      np.sandbox = np.sandbox || {};
+      np.sandbox.write = $('#p-sbwrite').value.split(',').map(s => s.trim()).filter(Boolean);
+      np.sandbox.env = $('#p-sbenv').value.split(',').map(s => s.trim()).filter(Boolean);
+      const nid = $('#p-id').value.trim();
+      if (nid && nid !== n.id && !g.nodes.has(nid)) {
+        g.nodes.delete(n.id); n.id = nid; g.nodes.set(nid, n);
+        g.edges.forEach(e => { if (e.a === sel.id) e.a = nid; if (e.b === sel.id) e.b = nid; });
+        g.sel = { type: 'node', id: nid };
+      }
+      g.render(); g.onChange();
+    };
+    pb.querySelectorAll('input,select,textarea').forEach(i => i.onchange = apply);
+    pb.querySelectorAll('.chip').forEach(c => c.onclick = () => {
+      p.sandbox = p.sandbox || {};
+      if (c.dataset.sb === 'net') { p.sandbox.net = p.sandbox.net === 'full' ? 'none' : 'full'; }
+      if (c.dataset.sb === 'open') { p.sandbox.open = !p.sandbox.open; }
+      c.classList.toggle('on'); apply();
+    });
+    $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
+  }
+  function bindProps(n, fields) {
+    $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
+    $('#p-id').onchange = () => {
+      const nid = $('#p-id').value.trim();
+      if (nid && nid !== n.id && !g.nodes.has(nid)) {
+        g.nodes.delete(n.id); n.id = nid; g.nodes.set(nid, n);
+        g.edges.forEach(e => { if (e.a === g.sel?.id) e.a = nid; if (e.b === g.sel?.id) e.b = nid; });
+        g.sel = { type: 'node', id: nid };
+        g.render(); g.onChange();
+      }
+    };
+    $('#p-note').onchange = () => { n.props.note = $('#p-note').value; g.onChange(); };
+  }
+
+  $('#save').onclick = async () => {
+    const spec = g.toSpec();
+    spec.id = flow.id;
+    spec.name = $('#f-name').value || flow.id;
+    const v = parseFloat($('#f-vram').value);
+    if (v > 0) spec.vram_gb = v;
+    spec.schedule = $('#f-sched').value || undefined;
+    spec.on_fail = $('#f-onfail').value;
+    const r = await api.put(`/api/flows/${flow.id}`, { flow: spec });
+    const vs = $('#vstatus');
+    if (r.data.ok) { vs.textContent = 'saved ✓'; vs.className = 'status ok'; }
+    else { vs.textContent = (r.data.errors || ['error'])[0]; vs.className = 'status err'; }
+  };
+  $('#run').onclick = async () => {
+    const r = await api.post(`/api/flows/${flow.id}/run`);
+    if (r.data.run_id) location.hash = `#/run/${r.data.run_id}`;
+    else alert(JSON.stringify(r.data));
+  };
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Delete' && g.sel && !e.target.closest('input,textarea,select')) {
+      if (g.sel.type === 'node') g.removeNode(g.sel.id);
+      else g.removeEdge(g.sel.a, g.sel.b);
+      g.sel = null; paintProps(null);
+    }
+  });
+}
+
+// ---------------------------------------------------------------- router
+let cleanup = null;
+async function route() {
+  if (cleanup) { cleanup(); cleanup = null; }
+  const h = location.hash || '#/flows';
+  let m;
+  if ((m = h.match(/#\/flow\/([\w-]+)/))) return viewEditor(m[1]);
+  if ((m = h.match(/#\/run\/([\w-]+)/))) return cleanup = await viewRun(m[1]);
+  if (h === '#/runs') return cleanup = await viewRuns();
+  if (h === '#/schedule') return viewSchedule();
+  return viewFlows();
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+models = (await api.get('/api/models')).models || [];
+refreshVram();
+setInterval(refreshVram, 15000);
+window.addEventListener('hashchange', route);
+route();

@@ -24,6 +24,7 @@ SANDBOX_KEYS = {"net", "write", "read", "tools", "env", "open"}
 NODE_KEYS = {
     "id", "kind", "run", "workdir", "agent", "model", "prompt",
     "produces", "timeout_min", "on_fail", "sandbox", "branches", "note",
+    "x", "y",  # canvas positions — persisted in the spec, ignored by the engine
 }
 FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "on_vram",
              "nodes", "edges", "start", "end"}
@@ -59,6 +60,8 @@ class Node:
     sandbox: dict[str, Any] = field(default_factory=dict)
     branches: list[list[str]] = field(default_factory=list)
     note: str = ""
+    x: float | None = None
+    y: float | None = None
 
 
 @dataclass
@@ -253,6 +256,9 @@ def load(path: str | Path) -> SpecResult:
         wd = rn.get("workdir", "")
         node.workdir = str(Path(wd).expanduser()) if wd else ""
         node.note = str(rn.get("note", ""))
+        for ax in ("x", "y"):
+            if isinstance(rn.get(ax), (int, float)):
+                setattr(node, ax, float(rn[ax]))
 
         prod = rn.get("produces", [])
         if prod and (not isinstance(prod, list) or not all(isinstance(x, str) for x in prod)):
