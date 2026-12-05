@@ -1,0 +1,363 @@
+"""Flow spec — YAML schema, loading, validation.
+
+A flow is a UML activity diagram in YAML: action nodes (agent / script),
+fork/join bars for parallel regions, start/end terminals, edges.
+
+The parser accepts the full v1 schema (including fork/join) so specs stay
+forward-valid; executors decide which shapes they support.
+
+See PLAN.md for the design.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+KINDS = {"script", "agent", "fork", "join"}
+VIRTUAL = {"start", "end"}  # terminal node ids allowed in edges only
+ON_FAIL = {"stop", "continue"}
+SANDBOX_KEYS = {"net", "write", "read", "tools", "env", "open"}
+NODE_KEYS = {
+    "id", "kind", "run", "workdir", "agent", "model", "prompt",
+    "produces", "timeout_min", "on_fail", "sandbox", "branches", "note",
+}
+FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "nodes", "edges", "start", "end"}
+
+_ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
+_CRON_RE = re.compile(r"^(\S+ +){4}\S+$")
+
+# Validator lint — dangerous-looking commands in `run:` strings.
+# These are warnings (silence per-node with `allow: ["..."]` — deferred) —
+# the real boundary is the sandbox, not the lint.
+_LINT: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\brm\s+(-[a-zA-Z]*f|--force)"), "rm -rf-like delete"),
+    (re.compile(r"\bsudo\b"), "sudo"),
+    (re.compile(r"\b(curl|wget)\b[^|]*\|\s*(ba)?sh\b"), "pipe-to-shell install"),
+    (re.compile(r"\bmkfs\b|\bdd\s+.*of=/dev/"), "disk-level write"),
+    (re.compile(r"\bchmod\s+777\b"), "chmod 777"),
+    (re.compile(r">\s*/dev/sd[a-z]"), "raw disk redirect"),
+]
+
+
+@dataclass
+class Node:
+    id: str
+    kind: str
+    run: str = ""
+    workdir: str = ""
+    agent: str = ""
+    model: str = ""
+    prompt: str = ""
+    produces: list[str] = field(default_factory=list)
+    timeout_min: float = 30.0
+    on_fail: str = "stop"
+    sandbox: dict[str, Any] = field(default_factory=dict)
+    branches: list[list[str]] = field(default_factory=list)
+    note: str = ""
+
+
+@dataclass
+class Flow:
+    id: str
+    name: str
+    path: Path
+    nodes: dict[str, Node]
+    edges: list[tuple[str, str]]
+    vram_gb: float | None = None
+    schedule: str = ""
+    on_fail: str = "stop"
+
+    def predecessors(self) -> dict[str, list[str]]:
+        preds: dict[str, list[str]] = {n: [] for n in self.nodes}
+        for a, b in self.edges:
+            if a in VIRTUAL or b in VIRTUAL:
+                continue
+            if b in preds:
+                preds[b].append(a)
+        return preds
+
+    def successors(self) -> dict[str, list[str]]:
+        succ: dict[str, list[str]] = {n: [] for n in self.nodes}
+        for a, b in self.edges:
+            if a in VIRTUAL or b in VIRTUAL:
+                continue
+            if a in succ:
+                succ[a].append(b)
+        return succ
+
+    def levels(self) -> list[list[str]]:
+        """Topological levels (Kahn). Raises ValueError on cycles."""
+        succ = self.successors()
+        indeg = {n: 0 for n in self.nodes}
+        for a, b in self.edges:
+            if a in indeg and b in indeg:
+                indeg[b] += 1
+        ready = sorted(n for n, d in indeg.items() if d == 0)
+        out: list[list[str]] = []
+        done = 0
+        while ready:
+            out.append(ready)
+            nxt: list[str] = []
+            for n in ready:
+                done += 1
+                for m in succ[n]:
+                    indeg[m] -= 1
+                    if indeg[m] == 0:
+                        nxt.append(m)
+            ready = sorted(nxt)
+        if done != len(self.nodes):
+            raise ValueError("cycle detected — flow graph must be a DAG")
+        return out
+
+    def branch_nodes(self) -> set[str]:
+        """Node ids that live inside some fork's branches."""
+        out: set[str] = set()
+        for n in self.nodes.values():
+            for br in n.branches:
+                out.update(br)
+        return out
+
+
+@dataclass
+class SpecResult:
+    flow: Flow | None
+    errors: list[str]
+    warnings: list[str]
+
+    @property
+    def ok(self) -> bool:
+        return self.flow is not None and not self.errors
+
+
+def _err(errors: list[str], where: str, msg: str) -> None:
+    errors.append(f"{where}: {msg}")
+
+
+def load(path: str | Path) -> SpecResult:
+    """Parse + validate a flow YAML. Always returns a SpecResult."""
+    p = Path(path)
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not p.exists():
+        return SpecResult(None, [f"{p}: no such file"], [])
+    try:
+        raw = yaml.safe_load(p.read_text())
+    except yaml.YAMLError as e:
+        return SpecResult(None, [f"{p}: YAML error — {e}"], [])
+    if not isinstance(raw, dict):
+        return SpecResult(None, [f"{p}: top level must be a mapping"], [])
+
+    for k in raw:
+        if k not in FLOW_KEYS:
+            warnings.append(f"{p}: unknown top-level key '{k}'")
+
+    fid = raw.get("id")
+    if not fid or not isinstance(fid, str) or not _ID_RE.match(fid):
+        _err(errors, fid or "(flow)", "missing/invalid 'id' (slug: [a-zA-Z][a-zA-Z0-9_-]*)")
+        fid = p.stem
+
+    on_fail = raw.get("on_fail", "stop")
+    if on_fail not in ON_FAIL:
+        _err(errors, fid, f"on_fail must be one of {sorted(ON_FAIL)}")
+
+    vram = raw.get("vram_gb")
+    if vram is not None and (not isinstance(vram, (int, float)) or vram <= 0):
+        _err(errors, fid, "vram_gb must be a positive number")
+        vram = None
+
+    sched = raw.get("schedule", "")
+    if sched:
+        if not _CRON_RE.match(str(sched)):
+            _err(errors, fid, f"schedule '{sched}' doesn't look like 5-field cron")
+        else:
+            try:
+                from croniter import croniter
+                if not croniter.is_valid(str(sched)):
+                    _err(errors, fid, f"schedule '{sched}' is not a valid cron expression")
+            except ImportError:
+                pass
+
+    # ---------------- nodes ----------------
+    raw_nodes = raw.get("nodes")
+    nodes: dict[str, Node] = {}
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        _err(errors, fid, "'nodes' must be a non-empty list")
+        raw_nodes = []
+    for i, rn in enumerate(raw_nodes):
+        where = f"{fid}.nodes[{i}]"
+        if not isinstance(rn, dict):
+            _err(errors, where, "node must be a mapping")
+            continue
+        for k in rn:
+            if k not in NODE_KEYS:
+                warnings.append(f"{where}: unknown key '{k}'")
+        nid = rn.get("id")
+        if not nid or not isinstance(nid, str) or not _ID_RE.match(nid):
+            _err(errors, where, "missing/invalid node id")
+            continue
+        if nid in VIRTUAL:
+            _err(errors, nid, f"'{nid}' is a reserved terminal id")
+            continue
+        if nid in nodes:
+            _err(errors, nid, "duplicate node id")
+            continue
+        kind = rn.get("kind")
+        if kind not in KINDS:
+            _err(errors, nid, f"kind must be one of {sorted(KINDS)}")
+            continue
+        node = Node(id=nid, kind=kind)
+        node.on_fail = rn.get("on_fail", on_fail)
+        if node.on_fail not in ON_FAIL:
+            _err(errors, nid, f"on_fail must be one of {sorted(ON_FAIL)}")
+        tm = rn.get("timeout_min", 30)
+        if not isinstance(tm, (int, float)) or tm <= 0:
+            _err(errors, nid, "timeout_min must be a positive number")
+        else:
+            node.timeout_min = float(tm)
+        wd = rn.get("workdir", "")
+        node.workdir = str(Path(wd).expanduser()) if wd else ""
+        node.note = str(rn.get("note", ""))
+
+        prod = rn.get("produces", [])
+        if prod and (not isinstance(prod, list) or not all(isinstance(x, str) for x in prod)):
+            _err(errors, nid, "produces must be a list of paths")
+        else:
+            node.produces = prod or []
+
+        sb = rn.get("sandbox", {})
+        if sb is not None and not isinstance(sb, dict):
+            _err(errors, nid, "sandbox must be a mapping")
+            sb = {}
+        sb = sb or {}
+        for k in sb:
+            if k not in SANDBOX_KEYS:
+                warnings.append(f"{nid}.sandbox: unknown key '{k}'")
+        if "net" in sb and sb["net"] not in ("none", "full"):
+            _err(errors, nid, "sandbox.net must be 'none' or 'full'")
+        node.sandbox = sb
+
+        if kind == "script":
+            node.run = str(rn.get("run", "") or "")
+            if not node.run.strip():
+                _err(errors, nid, "script node requires 'run'")
+            for rx, what in _LINT:
+                if rx.search(node.run):
+                    warnings.append(f"{nid}: '{node.run[:60]}' looks like {what} — sandbox is your real boundary")
+        elif kind == "agent":
+            node.agent = str(rn.get("agent", "") or "")
+            node.model = str(rn.get("model", "") or "")
+            node.prompt = str(rn.get("prompt", "") or "")
+            if not node.agent and not node.prompt:
+                _err(errors, nid, "agent node requires 'agent' and/or 'prompt'")
+            if not node.workdir:
+                warnings.append(f"{nid}: no workdir — agent runs in CWD")
+        elif kind == "fork":
+            brs = rn.get("branches")
+            if not isinstance(brs, list) or not brs:
+                _err(errors, nid, "fork requires non-empty 'branches' (list of node-id chains)")
+                brs = []
+            seen_in_fork: set[str] = set()
+            parsed: list[list[str]] = []
+            for bi, br in enumerate(brs):
+                if not isinstance(br, list) or not br:
+                    _err(errors, nid, f"branches[{bi}] must be a non-empty list of node ids")
+                    continue
+                chain = []
+                for bid in br:
+                    if not isinstance(bid, str):
+                        _err(errors, nid, f"branches[{bi}]: node id must be a string")
+                        continue
+                    if bid in seen_in_fork:
+                        _err(errors, nid, f"'{bid}' appears in two branches of one fork")
+                    seen_in_fork.add(bid)
+                    chain.append(bid)
+                parsed.append(chain)
+            node.branches = parsed
+        nodes[nid] = node
+
+    # ---------------- edges ----------------
+    edges: list[tuple[str, str]] = []
+    raw_edges = raw.get("edges", [])
+    if not isinstance(raw_edges, list):
+        _err(errors, fid, "'edges' must be a list of [from, to] pairs")
+        raw_edges = []
+    branch_members = {
+        n for nd in nodes.values() for br in nd.branches for n in br
+    }
+    for i, e in enumerate(raw_edges):
+        if not (isinstance(e, (list, tuple)) and len(e) == 2):
+            _err(errors, f"{fid}.edges[{i}]", "edge must be a [from, to] pair")
+            continue
+        a, b = e
+        for x in (a, b):
+            if x not in nodes and x not in VIRTUAL:
+                _err(errors, f"{fid}.edges[{i}]", f"unknown node '{x}'")
+        if a == b:
+            _err(errors, f"{fid}.edges[{i}]", "self-loop")
+        for x in (a, b):
+            if x in branch_members:
+                warnings.append(
+                    f"{fid}.edges[{i}]: '{x}' is inside a fork's branches — "
+                    "branch-internal wiring is implied by the chain, explicit edges are ignored"
+                )
+        edges.append((str(a), str(b)))
+
+    # branch ids must be real nodes, and each chain must be linear (each node
+    # has at most the chain's neighbours as in-branch relatives — enforced
+    # naturally since chains run sequentially)
+    for nd in nodes.values():
+        if nd.kind != "fork":
+            continue
+        for br in nd.branches:
+            for bid in br:
+                if bid not in nodes:
+                    _err(errors, nd.id, f"branch references unknown node '{bid}'")
+                elif nodes[bid].kind in ("fork", "join"):
+                    _err(errors, nd.id, f"branch node '{bid}' may not be a {nodes[bid].kind}")
+
+    # fork/join pairing: every fork should reach a join (warn only — a fork
+    # may legitimately fan out to independent tails in later engine versions)
+    if any(n.kind == "fork" for n in nodes.values()) and not any(
+        n.kind == "join" for n in nodes.values()
+    ):
+        warnings.append(f"{fid}: fork without join — branches will never reconverge")
+
+    flow = Flow(
+        id=fid,
+        name=str(raw.get("name") or fid),
+        path=p,
+        nodes=nodes,
+        edges=edges,
+        vram_gb=vram,
+        schedule=str(sched or ""),
+        on_fail=on_fail,
+    )
+
+    # cycle / DAG check
+    if nodes and not errors:
+        try:
+            flow.levels()
+        except ValueError as e:
+            _err(errors, fid, str(e))
+
+    return SpecResult(flow if not errors else None, errors, warnings)
+
+
+def find_flow(ref: str, flows_dir: Path) -> Path | None:
+    """Resolve a flow reference: explicit path, or id/name inside flows_dir."""
+    p = Path(ref).expanduser()
+    if p.exists():
+        return p
+    for cand in (flows_dir / f"{ref}.yaml", flows_dir / f"{ref}.yml"):
+        if cand.exists():
+            return cand
+    if flows_dir.is_dir():
+        for f in sorted(flows_dir.glob("*.y*ml")):
+            r = load(f)
+            if r.flow and (r.flow.id == ref or r.flow.name == ref):
+                return f
+    return None
