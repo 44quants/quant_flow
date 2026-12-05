@@ -26,8 +26,9 @@ function subscribe(onEv) {
 }
 
 // ---------------------------------------------------------------- shell
-function setNav(key) {
+function setNav(key, crumb) {
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
+  const c = $('#crumb'); if (c) c.innerHTML = crumb ? `<i>›</i>${crumb}` : '';
 }
 
 async function refreshVram() {
@@ -123,7 +124,7 @@ async function viewRuns() {
 }
 
 async function viewRun(id) {
-  setNav('runs');
+  setNav('runs', `run <b>${esc(id)}</b>`);
   const page = $('#page');
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div><div id="monitor"></div></div>`;
   if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
@@ -413,7 +414,7 @@ async function viewSchedule() {
 
 // ---------------------------------------------------------------- editor
 async function viewEditor(fid) {
-  setNav('flows');
+  setNav('flows', `edit <b>${esc(fid)}</b>`);
   const d = await api.get(`/api/flows/${fid}`);
   if (!d.flow) { $('#page').innerHTML = `<div class="screen"><h1>${fid}</h1><p class="err">${(d.errors || ['not found']).join('<br>')}</p></div>`; return; }
   const flow = d.flow;

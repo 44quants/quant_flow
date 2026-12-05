@@ -298,8 +298,11 @@ export class Graph {
     const W = 150, H = Math.max(60, W * (y1 - y0) / (x1 - x0));
     const sc = W / (x1 - x0);
     mm.setAttribute('width', W); mm.setAttribute('height', H);
+    this._mm = { x0, y0, sc };
+    const cr = this.svg.getBoundingClientRect();
+    const vp = `<rect class="mm-vp" x="${(-this.view.tx / this.view.s - x0) * sc}" y="${(-this.view.ty / this.view.s - y0) * sc}" width="${cr.width / this.view.s * sc}" height="${cr.height / this.view.s * sc}"/>`;
     mm.innerHTML = [...this.nodes.values()].map(n =>
-      `<rect x="${(n.x - x0) * sc}" y="${(n.y - y0) * sc}" width="${Math.max(4, n.w * sc)}" height="${Math.max(3, n.h * sc)}" rx="2" fill="var(--dim)" opacity=".8"/>`).join('');
+      `<rect x="${(n.x - x0) * sc}" y="${(n.y - y0) * sc}" width="${Math.max(4, n.w * sc)}" height="${Math.max(3, n.h * sc)}" rx="2" fill="var(--dim)" opacity=".8"/>`).join('') + vp;
   }
 
   // ---------------- interactions ----------------
@@ -311,6 +314,27 @@ export class Graph {
     svg.addEventListener('pointercancel', e => this._up(e));
     svg.addEventListener('wheel', e => this._wheel(e), { passive: false });
     svg.addEventListener('contextmenu', e => e.preventDefault());
+
+    const mm = document.getElementById('minimap');
+    if (mm) {
+      const jump = ev => {
+        if (!this._mm) return;
+        const r = mm.getBoundingClientRect(), cr = svg.getBoundingClientRect();
+        const wx = this._mm.x0 + (ev.clientX - r.left) / this._mm.sc;
+        const wy = this._mm.y0 + (ev.clientY - r.top) / this._mm.sc;
+        this.view.tx = cr.width / 2 - wx * this.view.s;
+        this.view.ty = cr.height / 2 - wy * this.view.s;
+        this.render();
+      };
+      mm.addEventListener('pointerdown', ev => {
+        ev.preventDefault();
+        try { mm.setPointerCapture(ev.pointerId); } catch { }
+        jump(ev);
+        const mv = e => { if (e.buttons) jump(e); };
+        mm.addEventListener('pointermove', mv);
+        mm.addEventListener('pointerup', () => mm.removeEventListener('pointermove', mv), { once: true });
+      });
+    }
   }
   _down(ev) {
     try { this.svg.setPointerCapture(ev.pointerId); } catch { /* non-real/pen pointer — proceed without capture */ }
