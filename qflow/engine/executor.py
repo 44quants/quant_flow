@@ -341,12 +341,20 @@ def _run_fork(fork: Node, ctx: _Ctx) -> str:
                 chain_aborted[i] = True
                 return
 
-    threads = [threading.Thread(target=branch_worker, args=(i, ch), daemon=True)
-               for i, ch in enumerate(chains)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    if fork.parallel:
+        threads = [threading.Thread(target=branch_worker, args=(i, ch), daemon=True)
+                   for i, ch in enumerate(chains)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    else:
+        # sequential fork: chains run one at a time (e.g. serialized GPU),
+        # but a stop-failure still aborts only its own chain
+        for i, ch in enumerate(chains):
+            if ctx.handle.aborted:
+                break
+            branch_worker(i, ch)
 
     failed = any(chain_aborted.values())
     status = "failed" if failed and not ctx.handle.aborted else (

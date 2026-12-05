@@ -23,7 +23,7 @@ ON_FAIL = {"stop", "continue"}
 SANDBOX_KEYS = {"net", "write", "read", "tools", "env", "open"}
 NODE_KEYS = {
     "id", "kind", "run", "workdir", "agent", "model", "prompt",
-    "produces", "timeout_min", "on_fail", "sandbox", "branches", "note",
+    "produces", "timeout_min", "on_fail", "sandbox", "branches", "parallel", "note",
     "x", "y",  # canvas positions — persisted in the spec, ignored by the engine
 }
 FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "on_vram",
@@ -59,6 +59,7 @@ class Node:
     on_fail: str = "stop"
     sandbox: dict[str, Any] = field(default_factory=dict)
     branches: list[list[str]] = field(default_factory=list)
+    parallel: bool = True  # fork-only: False runs branch chains one at a time
     note: str = ""
     x: float | None = None
     y: float | None = None
@@ -294,6 +295,11 @@ def load(path: str | Path) -> SpecResult:
             if not node.workdir:
                 warnings.append(f"{nid}: no workdir — agent runs in CWD")
         elif kind == "fork":
+            par = rn.get("parallel", True)
+            if not isinstance(par, bool):
+                _err(errors, nid, "'parallel' must be true or false")
+            else:
+                node.parallel = par
             brs = rn.get("branches")
             if brs is not None and not isinstance(brs, list):
                 _err(errors, nid, "'branches' must be a list of node-id chains")

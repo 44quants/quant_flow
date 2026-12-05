@@ -219,24 +219,26 @@ async function viewEditor(fid) {
 
   $('#page').innerHTML = `
     <div id="editor">
-      <aside id="palette">
-        <h4>quants</h4><div id="pal-models"></div>
-        <h4>nodes</h4>
-        <div class="pal-item" data-new="script">≡ script<div class="sub">shell command</div></div>
+      <div id="flowbar">
+        <span id="fb-id">${esc(flow.id)}</span>
+        <div id="flow-props"></div>
+        <span class="fb-gap"></span>
+        <button class="primary" id="save">save</button>
+        <button id="run">▶ run</button>
+        <span class="status" id="vstatus">${d.errors?.length ? 'invalid' : 'ok'}</span>
+      </div>
+      <div id="blocksbar">
+        <span class="blk-lab">quants</span><div id="pal-models"></div>
+        <span class="blk-lab">nodes</span>
+        <div class="pal-item" data-new="script">≡ script<div class="sub">shell</div></div>
         <div class="pal-item" data-new="fork">▬ fork<div class="sub">fan out</div></div>
         <div class="pal-item" data-new="join">▬ join<div class="sub">reconverge</div></div>
-        <h4>flow</h4>
-        <div id="flow-props"></div>
-      </aside>
-      <div id="canvas-wrap">
-        <svg id="canvas"></svg><svg id="minimap"></svg>
-        <div id="toolbar">
-          <button class="primary" id="save">save</button>
-          <button id="run">▶ run</button>
-          <span class="status" id="vstatus">${d.errors?.length ? 'invalid' : 'ok'}</span>
-        </div>
+        <div id="pull-zone"></div>
       </div>
-      <aside id="props"><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
+      <div id="ed-main">
+        <div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div>
+        <aside id="props"><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
+      </div>
     </div>`;
 
   const g = new Graph($('#canvas'), {
@@ -261,12 +263,12 @@ async function viewEditor(fid) {
       it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb}G</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
       pm.appendChild(it);
     }
-    pm.insertAdjacentHTML('beforeend', `
+    $('#pull-zone').innerHTML = `
       <div id="pull-box">
         <input id="pull-name" placeholder="pull quant, e.g. qwen3.5:4b">
         <button id="pull-btn">pull</button>
       </div>
-      <div id="pulls"></div>`);
+      <div id="pulls"></div>`;
     $('#pull-btn').onclick = async () => {
       const name = $('#pull-name').value.trim();
       if (!name) return;
@@ -305,10 +307,10 @@ async function viewEditor(fid) {
 
   function paintFlowProps(f) {
     $('#flow-props').innerHTML = `
-      <div class="field"><label>name</label><input id="f-name" value="${esc(f.name)}"></div>
-      <div class="field"><label>vram_gb (0=auto)</label><input id="f-vram" type="number" value="${f.vram_gb || ''}" placeholder="auto"></div>
-      <div class="field"><label>schedule (cron)</label><input id="f-sched" value="${esc(f.schedule || '')}" placeholder="0 7 * * *"></div>
-      <div class="field"><label>on_fail</label><select id="f-onfail"><option>stop</option><option ${f.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></div>`;
+      <label class="fb-f">name <input id="f-name" value="${esc(f.name)}"></label>
+      <label class="fb-f">vram <input id="f-vram" type="number" value="${f.vram_gb || ''}" placeholder="auto" title="vram_gb budget, empty = auto"></label>
+      <label class="fb-f">cron <input id="f-sched" value="${esc(f.schedule || '')}" placeholder="0 7 * * *"></label>
+      <label class="fb-f">on_fail <select id="f-onfail"><option>stop</option><option ${f.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></label>`;
   }
 
   function paintProps(sel) {

@@ -66,6 +66,20 @@ export class Graph {
       if (b === 'end') { hasEnd = true; eb = '__end'; }
       this.edges.push({ a: ea, b: eb });
     }
+    // declared fork branches render as chain edges — flagged virtual so
+    // they never persist (chain membership lives in `branches`, not edges)
+    for (const n of f.nodes || []) {
+      if (n.kind !== 'fork' || !n.branches) continue;
+      const succ = this.edges.filter(e => e.a === n.id).map(e => e.b);
+      for (const chain of n.branches) {
+        if (!chain.length) continue;
+        this.edges.push({ a: n.id, b: chain[0], v: 1 });
+        for (let i = 0; i + 1 < chain.length; i++)
+          this.edges.push({ a: chain[i], b: chain[i + 1], v: 1 });
+        for (const s of succ)
+          this.edges.push({ a: chain[chain.length - 1], b: s, v: 1 });
+      }
+    }
     if (hasStart || !this.edges.length) this.addNodeSilent('__start', 'start', 0, 0);
     if (hasEnd) this.addNodeSilent('__end', 'end', 0, 0);
     const unpositioned = [...this.nodes.values()].filter(n => n.kind !== 'start' && n.kind !== 'end');
@@ -81,7 +95,7 @@ export class Graph {
     this.nodes.set(id, { id, kind, x: x || 0, y: y || 0, ...dims, props });
   }
   toSpec() {
-    const edges = this.edges.map(({ a, b }) => [
+    const edges = this.edges.filter(e => !e.v).map(({ a, b }) => [
       a === '__start' ? 'start' : a, b === '__end' ? 'end' : b]);
     return {
       nodes: [...this.nodes.values()]
@@ -175,18 +189,20 @@ export class Graph {
       const na = this.nodes.get(e.a), nb = this.nodes.get(e.b);
       if (!na || !nb) continue;
       const p = this._edgePath(na, nb);
-      const hit = document.createElementNS(NS, 'path');
-      hit.setAttribute('d', p); hit.setAttribute('class', 'edge-hit');
-      hit.dataset.a = e.a; hit.dataset.b = e.b;
       const el = document.createElementNS(NS, 'path');
       el.setAttribute('d', p);
       const stB = this.state[e.b];
       let cls = 'edge';
+      if (e.v) cls += ' virtual';
       if (this.sel?.type === 'edge' && this.sel.a === e.a && this.sel.b === e.b) cls += ' hot';
       else if (stB === 'running') cls += ' active';
       else if (stB === 'done') cls += ' done';
       else if (stB === 'failed') cls += ' fail';
       el.setAttribute('class', cls);
+      if (e.v) { this._edgeG.append(el); continue; }  // no hit path — not editable
+      const hit = document.createElementNS(NS, 'path');
+      hit.setAttribute('d', p); hit.setAttribute('class', 'edge-hit');
+      hit.dataset.a = e.a; hit.dataset.b = e.b;
       this._edgeG.append(hit, el);
     }
 

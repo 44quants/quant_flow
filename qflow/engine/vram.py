@@ -101,7 +101,7 @@ def validate_flow(flow: Flow, sizes: dict[str, float],
             continue
         chains = flow.resolve_branches(n)
         per_branch = [max((fp(b) for b in chain), default=0.0) for chain in chains]
-        need = sum(per_branch)
+        need = sum(per_branch) if n.parallel else max(per_branch, default=0.0)
         if need > budget:
             errors.append(
                 f"fork '{n.id}' needs {need:.1f} GB across {len(chains)} branches "
@@ -112,15 +112,20 @@ def validate_flow(flow: Flow, sizes: dict[str, float],
 
 def fork_need_gb(flow: Flow, fork_id: str, sizes: dict[str, float],
                  overhead: float = DEFAULT_OVERHEAD) -> float:
-    """Worst-case concurrent footprint of a fork: Σ per-branch peaks."""
+    """Worst-case concurrent footprint of a fork: Σ per-branch peaks
+    (max for sequential forks — branches never run concurrently)."""
+    fork = flow.nodes[fork_id]
     total = 0.0
-    for chain in flow.resolve_branches(flow.nodes[fork_id]):
+    for chain in flow.resolve_branches(fork):
         peak = 0.0
         for bid in chain:
             n = flow.nodes[bid]
             if n.kind == "agent" and n.model:
                 peak = max(peak, node_footprint_gb(n.model, sizes, overhead) or 0.0)
-        total += peak
+        if fork.parallel:
+            total += peak
+        else:
+            total = max(total, peak)
     return total
 
 

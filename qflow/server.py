@@ -147,10 +147,18 @@ def create_app(cfg: Config) -> FastAPI:
 
     def _all_flows() -> list[dict]:
         out: list[dict] = []
-        if BUILTIN_FLOWS.is_dir():
-            out += [_flow_summary(f, True) for f in sorted(BUILTIN_FLOWS.glob("*.y*ml"))]
+        user_ids: set[str] = set()
         if cfg.flows_dir.is_dir():
-            out += [_flow_summary(f, False) for f in sorted(cfg.flows_dir.glob("*.y*ml"))]
+            for f in sorted(cfg.flows_dir.glob("*.y*ml")):
+                s = _flow_summary(f, False)
+                user_ids.add(s.get("id", ""))
+                out.append(s)
+        if BUILTIN_FLOWS.is_dir():
+            for f in sorted(BUILTIN_FLOWS.glob("*.y*ml")):
+                s = _flow_summary(f, True)
+                if s.get("id") in user_ids:
+                    continue  # user copy shadows the builtin — show once
+                out.append(s)
         return out
 
     def _find_flow(fid: str) -> Path | None:
