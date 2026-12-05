@@ -670,6 +670,9 @@ function wirePullSuggest() {
       : '<div class="sug-row muted">no matches</div>')
       + '<div class="sug-foot">ollama.com registry · ↓↑ move · enter pick+pull · tab pick · esc</div>';
     sug.hidden = false;
+    const br = $('#pull-box').getBoundingClientRect();
+    sug.style.top = (br.bottom + 6) + 'px';
+    sug.style.right = Math.max(8, window.innerWidth - br.right) + 'px';
     paintSug();
     sug.querySelectorAll('.sug-row[data-i]').forEach(r =>
       r.onmousedown = ev => { ev.preventDefault(); accept(+r.dataset.i); });
@@ -706,6 +709,8 @@ function wirePullSuggest() {
   pin.oninput = refreshSug;
   pin.onfocus = () => { if (pin.value.trim()) refreshSug(); };
   pin.onblur = () => setTimeout(hideSug, 150);
+  const bb = $('#blocksbar');
+  if (bb) bb.onscroll = hideSug;
   pin.onkeydown = ev => {
     if (ev.key === 'Escape') { hideSug(); return; }
     if (sug.hidden) {
