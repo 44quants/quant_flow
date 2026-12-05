@@ -141,7 +141,11 @@ a.fcard { text-decoration: none; color: inherit; }
 .st { border-radius: 10px; padding: 1px 9px; font-size: 11px; }
 .st.completed, .st.done { color: var(--green); background: #4ade8015; }
 .st.failed { color: var(--red); background: #f8717115; }
-.st.running { color: var(--cyan); background: #4fd6e815; }
+.st.running { color: var(--cyan); background: #4fd6e815;
+  display: inline-flex; align-items: center; gap: 6px; }
+.st.running::before { content: ''; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--cyan); box-shadow: 0 0 6px var(--cyan);
+  animation: lpulse 1.4s ease-in-out infinite; }
 .st.aborted, .st.skipped { color: var(--dim); background: #8b90a315; }
 
 /* ---- editor layout: flowbar / blocks strip / canvas+props ---- */
