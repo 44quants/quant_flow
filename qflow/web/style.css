@@ -59,6 +59,20 @@ textarea { resize: vertical; }
   color: var(--dim); font-size: 12px; }
 #crumb i { color: var(--accent); font-style: normal; font-weight: 700; }
 #crumb b { color: var(--txt); font-weight: 600; }
+
+/* modal */
+.modal-wrap { position: fixed; inset: 0; background: #05070cc0;
+  backdrop-filter: blur(3px); display: flex; align-items: center;
+  justify-content: center; z-index: 200; }
+.modal { background: var(--panel); border: 1px solid var(--line);
+  border-radius: 12px; padding: 18px 20px 16px; width: 340px;
+  box-shadow: 0 20px 60px #000a; animation: mpop .15s ease; }
+@keyframes mpop { from { transform: scale(.94); opacity: 0; } }
+.modal h4 { margin: 0 0 8px; font-size: 14px; color: var(--txt); }
+.modal p { margin: 0 0 16px; font-size: 12px; color: var(--dim);
+  line-height: 1.55; }
+.modal p b { color: var(--txt); }
+.modal .m-btns { display: flex; justify-content: flex-end; gap: 8px; }
 #vram { font-size: 11px; color: var(--dim); white-space: nowrap; }
 #vram .meter { display: inline-block; width: 90px; height: 6px; background: var(--bg2);
   border-radius: 3px; overflow: hidden; vertical-align: middle; margin-left: 8px; }
@@ -299,9 +313,12 @@ a.fcard { text-decoration: none; color: inherit; }
 #runlog .loghdr .lh-id { color: var(--txt); font-size: 12px; }
 #runlog .loghdr .lh-sub { margin-top: 4px; font-size: 10px; }
 #runlog .loghdr .lh-focus b { font-weight: 700; }
-#runlog .loghdr .elapsed { margin-left: auto; color: var(--cyan);
+#runlog .loghdr .lh-right { margin-left: auto; display: flex;
+  align-items: center; gap: 12px; }
+#runlog .loghdr .elapsed { color: var(--cyan);
   font-size: 22px; font-weight: 700; line-height: 1;
   font-variant-numeric: tabular-nums; }
+#runlog .loghdr .lh-stop { font-size: 12px; padding: 5px 14px; }
 #runlog .pinbar { display: flex; align-items: center; gap: 8px;
   padding: 5px 12px; border-bottom: 1px solid var(--line); font-size: 11px; }
 #runlog .pinbar button { font-size: 10px; padding: 2px 9px; }

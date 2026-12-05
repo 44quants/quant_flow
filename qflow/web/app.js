@@ -26,6 +26,24 @@ function subscribe(onEv) {
 }
 
 // ---------------------------------------------------------------- shell
+function askConfirm({ title, msg, ok = 'confirm' }) {
+  return new Promise(res => {
+    const w = document.createElement('div');
+    w.className = 'modal-wrap';
+    w.innerHTML = `<div class="modal"><h4>${esc(title)}</h4><p>${msg}</p>
+      <div class="m-btns"><button class="go" data-x="0">cancel</button>
+      <button class="go danger" data-x="1">${esc(ok)}</button></div></div>`;
+    document.body.appendChild(w);
+    const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
+    const kd = e => { if (e.key === 'Escape') done(false); if (e.key === 'Enter') done(true); };
+    document.addEventListener('keydown', kd);
+    w.onclick = e => {
+      if (e.target === w) return done(false);
+      const b = e.target.closest('[data-x]'); if (b) done(b.dataset.x === '1');
+    };
+  });
+}
+
 function setNav(key, crumb) {
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
   const c = $('#crumb'); if (c) c.innerHTML = crumb ? `<i>›</i>${crumb}` : '';
@@ -67,7 +85,9 @@ async function viewFlows() {
       const act = ev.target.dataset?.act;
       if (act === 'edit') location.hash = `#/flow/${f.id}`;
       if (act === 'run') { await api.post(`/api/flows/${f.id}/run`); location.hash = '#/runs'; }
-      if (act === 'del' && confirm(`delete flow ${f.id}?`)) { await api.del(`/api/flows/${f.id}`); viewFlows(); }
+      if (act === 'del' && await askConfirm({ title: 'delete flow?', ok: 'delete',
+        msg: `Removes <b>${esc(f.id)}</b> and its yaml from the flow store. Runs history is kept.` })) {
+        await api.del(`/api/flows/${f.id}`); viewFlows(); }
     };
     cards.appendChild(c);
   }
@@ -115,7 +135,9 @@ async function viewRuns() {
         <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>` : ''}</td>
       </tr>`).join('')}</table>`;
     w.querySelectorAll('[data-stop]').forEach(b => b.onclick = async () => {
-      await api.post(`/api/runs/${b.dataset.stop}/stop`); paint();
+      if (await askConfirm({ title: 'stop run?', ok: '■ stop',
+        msg: `Kills run <b>${esc(b.dataset.stop)}</b> — the running node's process group is terminated, remaining nodes are skipped.` })) {
+        await api.post(`/api/runs/${b.dataset.stop}/stop`); paint(); }
     });
   };
   await paint();
@@ -128,6 +150,13 @@ async function viewRun(id) {
   const page = $('#page');
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div><div id="runlog"></div><div id="monitor"></div></div>`;
   if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
+  $('#runlog').addEventListener('click', async e => {  // delegated — survives shell() rewrites
+    if (!e.target.closest('#hdr-stop')) return;
+    if (await askConfirm({ title: 'stop run?', ok: '■ stop',
+      msg: `Kills run <b>${esc(id)}</b> — the running node's process group is terminated, remaining nodes are skipped.` })) {
+      await api.post(`/api/runs/${id}/stop`); load();
+    }
+  });
   const mon = new Monitor($('#monitor'));
   mon.start();
   const g = new Graph($('#canvas'), { editable: false,
@@ -260,8 +289,9 @@ async function viewRun(id) {
     runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
     const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
     const cur = focus ? `<span class="lh-focus">watching <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] && !done ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}</span>` : '';
+    const stopBtn = done ? '' : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
     hdr = `<div class="lh-top"><span class="lh-id">run <b>${id}</b></span><span class="st ${d.run.status}">${d.run.status}</span>` +
-      `<span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span></div>` +
+      `<span class="lh-right"><span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>${stopBtn}</span></div>` +
       `<div class="lh-sub">${esc(d.run.flow_id)}${cur ? ' · ' + cur : ''}</div>`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
     if (!load.seeded) {
