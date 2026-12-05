@@ -81,11 +81,25 @@ export class Graph {
           this.edges.push({ a: chain[chain.length - 1], b: s, v: 1 });
       }
     }
-    if (hasStart || !this.edges.length) this.addNodeSilent('__start', 'start', 0, 0);
-    if (hasEnd) this.addNodeSilent('__end', 'end', 0, 0);
+    const lay = f.layout || {};
+    if (hasStart || !this.edges.length)
+      this.addNodeSilent('__start', 'start', lay.start?.x, lay.start?.y);
+    if (hasEnd)
+      this.addNodeSilent('__end', 'end', lay.end?.x, lay.end?.y);
     const unpositioned = [...this.nodes.values()].filter(n => n.kind !== 'start' && n.kind !== 'end');
     if (unpositioned.length && !unpositioned.some(n => n.x || n.y)) this.autoLayout();
-    else this.fitView();
+    else {
+      // terminals with no saved position (older spec) — park them at the
+      // graph edges instead of stacking at the origin
+      const xs = unpositioned.map(n => n.x), ys = unpositioned.map(n => n.y);
+      if (xs.length) {
+        const st = this.nodes.get('__start'), en = this.nodes.get('__end');
+        const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+        if (st && !st.x && !st.y) { st.x = Math.min(...xs) - 140; st.y = cy; }
+        if (en && !en.x && !en.y) { en.x = Math.max(...xs) + NODE_W + 140; en.y = cy; }
+      }
+      this.fitView();
+    }
     this.render();
   }
   addNodeSilent(id, kind, x, y, props = {}) {
@@ -98,11 +112,16 @@ export class Graph {
   toSpec() {
     const edges = this.edges.filter(e => !e.v).map(({ a, b }) => [
       a === '__start' ? 'start' : a, b === '__end' ? 'end' : b]);
+    const st = this.nodes.get('__start'), en = this.nodes.get('__end');
+    const layout = {};
+    if (st) layout.start = { x: Math.round(st.x), y: Math.round(st.y) };
+    if (en) layout.end = { x: Math.round(en.x), y: Math.round(en.y) };
     return {
       nodes: [...this.nodes.values()]
         .filter(n => n.kind !== 'start' && n.kind !== 'end')
         .map(n => ({ ...n.props, id: n.id, kind: n.kind, x: Math.round(n.x), y: Math.round(n.y) })),
       edges,
+      ...(Object.keys(layout).length ? { layout } : {}),
     };
   }
   autoLayout() {

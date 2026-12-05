@@ -185,6 +185,7 @@ def create_app(cfg: Config) -> FastAPI:
             out["flow"] = {
                 "id": f.id, "name": f.name, "vram_gb": f.vram_gb,
                 "schedule": f.schedule, "on_fail": f.on_fail, "on_vram": f.on_vram,
+                "layout": f.layout or None,
                 "edges": [list(e) for e in f.edges],
                 "nodes": [
                     {k: v for k, v in vars(n).items() if v not in ("", [], {}, None)}
