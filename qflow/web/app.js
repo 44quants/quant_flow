@@ -265,7 +265,7 @@ class Monitor {
     const W = 120, H = 14, pts = vals.slice(-30);
     const step = W / (pts.length - 1 || 1);
     const p = pts.map((v, i) => `${(i * step).toFixed(1)},${(H - Math.min(1, v / max) * H).toFixed(1)}`).join(' ');
-    return `<svg class="spark" width="${W}" height="${H}"><polyline points="${p}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
+    return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${p}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
   }
   gauge(pct, cls = '') {
     return `<div class="gauge ${cls}"><i style="width:${Math.min(100, pct)}%"></i></div>`;
