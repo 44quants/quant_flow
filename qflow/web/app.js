@@ -44,6 +44,51 @@ function askConfirm({ title, msg, ok = 'confirm' }) {
   });
 }
 
+function askMsg({ title = 'notice', msg }) {
+  return new Promise(res => {
+    const w = document.createElement('div');
+    w.className = 'modal-wrap';
+    w.innerHTML = `<div class="modal"><h4>${esc(title)}</h4><p>${msg}</p>
+      <div class="m-btns"><button class="go" data-x="1">ok</button></div></div>`;
+    document.body.appendChild(w);
+    const done = () => { w.remove(); document.removeEventListener('keydown', kd); res(); };
+    const kd = e => { if (e.key === 'Escape' || e.key === 'Enter') done(); };
+    document.addEventListener('keydown', kd);
+    w.onclick = e => { if (e.target === w || e.target.closest('[data-x]')) done(); };
+  });
+}
+
+function askInput({ title, msg = '', ok = 'ok', placeholder = '', pattern = null, hint = '' }) {
+  return new Promise(res => {
+    const w = document.createElement('div');
+    w.className = 'modal-wrap';
+    w.innerHTML = `<div class="modal"><h4>${esc(title)}</h4>
+      ${msg ? `<p>${msg}</p>` : ''}
+      <input class="m-in" spellcheck="false" autocomplete="off" placeholder="${esc(placeholder)}">
+      <div class="m-err"></div>
+      <div class="m-btns"><button class="go" data-x="0">cancel</button>
+      <button class="go primary" data-x="1">${esc(ok)}</button></div></div>`;
+    document.body.appendChild(w);
+    const inp = w.querySelector('.m-in'), er = w.querySelector('.m-err');
+    inp.focus();
+    const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
+    const bad = t => { er.textContent = t; inp.classList.add('err'); };
+    const submit = () => {
+      const v = inp.value.trim();
+      if (!v) return bad('required');
+      if (pattern && !pattern.test(v)) return bad(hint || 'invalid value');
+      done(v);
+    };
+    const kd = e => { if (e.key === 'Escape') done(null); if (e.key === 'Enter') submit(); };
+    document.addEventListener('keydown', kd);
+    w.onclick = e => {
+      if (e.target === w) return done(null);
+      const b = e.target.closest('[data-x]'); if (b) b.dataset.x === '1' ? submit() : done(null);
+    };
+    inp.oninput = () => { er.textContent = ''; inp.classList.remove('err'); };
+  });
+}
+
 // lightweight bash highlighter — escape first, then one-pass tokenize
 const BASH_TOK = /(#[^\n]*)|("(?:[^"\\\n]|\\[\s\S])*")|('[^'\n]*')|(\$\{[^}\n]*\}|\$\(|\$[A-Za-z_]\w*|\$[\d!@#?*\-])|\b(if|then|elif|else|fi|for|while|until|do|done|case|esac|in|function|select|time|coproc|echo|cd|exit|return|export|local|readonly|declare|typeset|set|unset|shift|trap|source|eval|exec|let|read|test|true|false|umask|alias|unalias)\b|(\b\d+(?:\.\d+)?\b)/g;
 const BASH_CLS = ['tk-cm', 'tk-st', 'tk-st', 'tk-vr', 'tk-kw', 'tk-nm'];
@@ -116,12 +161,13 @@ async function viewFlows() {
     }
   };
   $('#newflow').onclick = async () => {
-    const id = prompt('flow id (slug):');
+    const id = await askInput({ title: 'new flow', ok: 'create', placeholder: 'my-flow',
+      pattern: /^[a-zA-Z][a-zA-Z0-9_-]*$/, hint: 'slug: start with a letter, then letters, digits, - or _' });
     if (!id) return;
     const flow = { id, name: id, nodes: [{ id: 'first-step', kind: 'script', run: 'echo hello', x: 200, y: 120 }], edges: [] };
     const r = await api.put(`/api/flows/${id}`, { flow });
     if (r.data.ok) location.hash = `#/flow/${id}`;
-    else alert((r.data.errors || ['save failed']).join('\n'));
+    else askMsg({ title: 'could not create flow', msg: esc((r.data.errors || ['save failed']).join('<br>')) });
   };
   paintLive();
   const t = setInterval(paintLive, 4000);
@@ -731,7 +777,7 @@ async function viewEditor(fid) {
   $('#run').onclick = async () => {
     const r = await api.post(`/api/flows/${flow.id}/run`);
     if (r.data.run_id) location.hash = `#/run/${r.data.run_id}`;
-    else alert(JSON.stringify(r.data));
+    else askMsg({ title: 'could not start run', msg: esc(r.data.error || (r.data.errors || ['failed']).join('<br>')) });
   };
   const onKey = e => {
     if (e.key === 'Delete' && g.sel && !e.target.closest('input,textarea,select')) {

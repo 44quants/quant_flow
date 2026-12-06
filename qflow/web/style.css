@@ -73,6 +73,9 @@ textarea { resize: vertical; }
   line-height: 1.55; }
 .modal p b { color: var(--txt); }
 .modal .m-btns { display: flex; justify-content: flex-end; gap: 8px; }
+.modal .m-in { width: 100%; box-sizing: border-box; margin-bottom: 4px; }
+.modal .m-in.err { border-color: var(--red); }
+.modal .m-err { min-height: 15px; font-size: 10.5px; color: var(--red); margin-bottom: 8px; }
 #vram { font-size: 11px; color: var(--dim); white-space: nowrap; }
 #vram .meter { display: inline-block; width: 90px; height: 6px; background: var(--bg2);
   border-radius: 3px; overflow: hidden; vertical-align: middle; margin-left: 8px; }
