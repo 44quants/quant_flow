@@ -26,8 +26,8 @@ NODE_KEYS = {
     "produces", "timeout_min", "on_fail", "sandbox", "branches", "parallel", "note",
     "x", "y",  # canvas positions — persisted in the spec, ignored by the engine
 }
-FLOW_KEYS = {"id", "name", "vram_gb", "schedule", "on_fail", "on_vram",
-             "nodes", "edges", "start", "end", "layout"}
+FLOW_KEYS = {"id", "name", "description", "vram_gb", "schedule", "on_fail",
+             "on_vram", "nodes", "edges", "start", "end", "layout"}
 
 _ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _CRON_RE = re.compile(r"^(\S+ +){4}\S+$")
@@ -74,6 +74,7 @@ class Flow:
     edges: list[tuple[str, str]]
     vram_gb: float | None = None
     schedule: str = ""
+    description: str = ""
     on_fail: str = "stop"
     on_vram: str = "fail"  # fail | warn — what to do when a fork exceeds budget
     layout: dict[str, Any] = field(default_factory=dict)  # terminal positions: {start:{x,y}, end:{x,y}}
@@ -411,6 +412,7 @@ def load(path: str | Path) -> SpecResult:
         edges=edges,
         vram_gb=vram,
         schedule=str(sched or ""),
+        description=str(raw.get("description") or ""),
         on_fail=on_fail,
         on_vram=on_vram,
         layout=raw.get("layout") if isinstance(raw.get("layout"), dict) else {},

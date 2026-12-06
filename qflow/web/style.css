@@ -140,6 +140,13 @@ a.fcard { text-decoration: none; color: inherit; }
 .rtable td { padding: 7px 10px; border-bottom: 1px solid var(--bg2); }
 .rtable .runsub { display: block; font-size: 10.5px; color: var(--dim); margin-top: 1px;
   font-family: var(--mono); }
+#pbody .fflow { font-weight: 600; color: var(--txt); }
+#pbody .fmeta { margin-top: 14px; border-top: 1px solid var(--bg2); padding-top: 10px; }
+#pbody .fmeta > div { display: flex; justify-content: space-between; gap: 10px;
+  font-size: 11px; padding: 2px 0; }
+#pbody .fmeta span { color: var(--dim); }
+#pbody .fmeta b { font-weight: 500; color: var(--txt); text-align: right; }
+#pbody #pf-desc { resize: vertical; }
 .st { border-radius: 10px; padding: 1px 9px; font-size: 11px; }
 .st.completed, .st.done { color: var(--green); background: #4ade8015; }
 .st.failed { color: var(--red); background: #f8717115; }

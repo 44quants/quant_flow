@@ -507,6 +507,7 @@ async function viewEditor(fid) {
   g.fitView();
   paintFlowProps(flow);
   paintPalette();
+  paintProps(null);
   $('#save').disabled = true;  // unchanged until first edit
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
@@ -587,7 +588,22 @@ async function viewEditor(fid) {
 
   function paintProps(sel) {
     const pb = $('#pbody');
-    if (!sel) { pb.innerHTML = '<span class="muted">select a node or an edge</span>'; return; }
+    if (!sel) {  // flow-level view: description (editable) + facts
+      const kinds = {};
+      for (const n of g.nodes.values()) if (n.kind !== 'start' && n.kind !== 'end') kinds[n.kind] = (kinds[n.kind] || 0) + 1;
+      pb.innerHTML = `
+        <div class="field"><label>flow</label><div class="fflow">${esc(flow.name)}</div></div>
+        <div class="field"><label>description</label><textarea id="pf-desc" rows="7" placeholder="what does this flow do?">${esc(flow.description || '')}</textarea></div>
+        <div class="fmeta">
+          <div><span>id</span><b>${esc(flow.id)}</b></div>
+          <div><span>nodes</span><b>${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(' · ') || '0'}</b></div>
+          <div><span>schedule</span><b>${flow.schedule ? esc(flow.schedule) : '—'}</b></div>
+          <div><span>vram</span><b>${flow.vram_gb ? flow.vram_gb + ' GB' : 'auto'}</b></div>
+          <div><span>on_fail</span><b>${esc(flow.on_fail || 'stop')}</b></div>
+        </div>`;
+      $('#pf-desc').oninput = () => { flow.description = $('#pf-desc').value; g.onChange(); };
+      return;
+    }
     if (sel.type === 'edge') {
       pb.innerHTML = `<div class="field"><label>edge</label><div>${sel.a} → ${sel.b}</div></div>
         <div class="actions"><button class="go danger" id="del-edge">delete edge</button></div>`;
@@ -698,6 +714,8 @@ async function viewEditor(fid) {
     const spec = g.toSpec();
     spec.id = flow.id;
     spec.name = $('#f-name').value || flow.id;
+    const desc = $('#pf-desc') ? $('#pf-desc').value : (flow.description || '');
+    if (desc.trim()) spec.description = desc.trim();
     const v = parseFloat($('#f-vram').value);
     if (v > 0) spec.vram_gb = v;
     spec.schedule = $('#f-sched').value || undefined;
