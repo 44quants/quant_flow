@@ -35,7 +35,7 @@ from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
 from .db import DB
 from .engine.executor import run_flow
 
-app = typer.Typer(help="QuantFlow — local agents orchestration.", no_args_is_help=True)
+app = typer.Typer(help="QuantFlow · Local Agents Orchestration.", no_args_is_help=True)
 console = Console()
 err_console = Console(stderr=True)
 
