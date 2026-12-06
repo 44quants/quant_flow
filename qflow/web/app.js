@@ -135,10 +135,9 @@ async function viewRuns() {
     const { runs, active } = await api.get('/api/runs');
     const w = $('#rwrap');
     if (!runs.length) { w.innerHTML = '<p class="muted">no runs yet</p>'; return; }
-    w.innerHTML = `<table class="rtable"><tr><th>run</th><th>flow</th><th>status</th><th>started</th><th>finished</th><th></th></tr>
+    w.innerHTML = `<table class="rtable"><tr><th>run</th><th>status</th><th>started</th><th>finished</th><th></th></tr>
       ${runs.map(r => `<tr>
-        <td><a href="#/run/${r.id}">${r.id.slice(0, 12)}</a></td>
-        <td>${r.flow_id}</td>
+        <td><a href="#/run/${r.id}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
         <td><span class="st ${r.status}">${r.status}</span></td>
         <td>${r.created_at.slice(0, 19).replace('T', ' ')}</td>
         <td>${(r.finished_at || '—').slice(0, 19).replace('T', ' ')}</td>
@@ -300,9 +299,11 @@ async function viewRun(id) {
     const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
     const cur = focus ? `<span class="lh-focus">watching <b style="color:${ncol(focus)}">${esc(focus)}</b>${startedAt[focus] && !done ? ' ' + fmtDur(Date.now() - startedAt[focus]) : ''}</span>` : '';
     const stopBtn = done ? '' : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
-    hdr = `<div class="lh-top"><span class="lh-id">run <b>${id}</b></span><span class="st ${d.run.status}">${d.run.status}</span>` +
+    const fname = d.run.flow_name || d.run.flow_id;
+    if (!load.named) { load.named = true; setNav('runs', `run <b>${esc(fname)}</b>`); }
+    hdr = `<div class="lh-top"><span class="lh-id">run <b>${esc(fname)}</b></span><span class="st ${d.run.status}">${d.run.status}</span>` +
       `<span class="lh-right"><span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>${stopBtn}</span></div>` +
-      `<div class="lh-sub">${esc(d.run.flow_id)}${cur ? ' · ' + cur : ''}</div>`;
+      `<div class="lh-sub">${esc(id)}${cur ? ' · ' + cur : ''}</div>`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
     if (!load.seeded) {
       load.seeded = true;
