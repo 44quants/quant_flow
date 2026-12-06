@@ -99,6 +99,28 @@ Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
 - `x`/`y` positions are cosmetic; omit them and the UI auto-snakes a
   layout. Don't hand-tune unless asked.
 
+## Small-model quant pattern: produce → gate (don't trust tool args)
+
+Models ≤ ~11B (e.g. Bielik, llama3.1) frequently fail to serialize long
+real content into `write`/`edit` tool arguments — they emit placeholders
+(„Poprawiony tytuł"), `</tool_call>` fragments, or templates. Their
+*chat* output is usually correct. When a quant must transform a file:
+
+1. Persona: `read` input → print the whole corrected file **as the
+   reply text** (deny `edit`/`write` entirely — write attempts waste
+   budget and produce garbage anyway).
+2. A following `script` node harvests the last contiguous block of
+   payload lines from `$QFLOW_RUN_DIR/logs/<quant-node>.log`,
+   validates hard (line count, strict parse, required keys, immutable
+   fields byte-identical to the original), and only then replaces the
+   file — worst case is *unchanged input*, never corruption.
+3. Same node can add a deterministic fallback (direct `ollama
+   /api/generate` per line, needs `sandbox.net: full`) so the
+   correction still lands when the quant's output is unusable.
+
+Working example: `defcon-proofread`/`defcon-proofcheck` in defcon-fomo
+(`defcon/.opencode/agents/proofread.md` + `scripts/proofguard.js`).
+
 ## Verify a flow actually works
 
 ```bash
