@@ -30,7 +30,14 @@ FLOW_KEYS = {"id", "name", "description", "vram_gb", "schedule", "on_fail",
              "on_vram", "nodes", "edges", "start", "end", "layout"}
 
 _ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CRON_RE = re.compile(r"^(\S+ +){4}\S+$")
+
+# structural sanity caps — a spec is a diagram, not a dataset
+MAX_NODES = 500
+MAX_EDGES = 2000
+MAX_PRODUCES = 200
+MAX_BRANCH_CHAINS = 64
 
 # Validator lint — dangerous-looking commands in `run:` strings.
 # These are warnings (silence per-node with `allow: ["..."]` — deferred) —
@@ -243,6 +250,9 @@ def load(path: str | Path) -> SpecResult:
     if not isinstance(raw_nodes, list) or not raw_nodes:
         _err(errors, fid, "'nodes' must be a non-empty list")
         raw_nodes = []
+    elif len(raw_nodes) > MAX_NODES:
+        _err(errors, fid, f"too many nodes (max {MAX_NODES})")
+        raw_nodes = raw_nodes[:MAX_NODES]
     for i, rn in enumerate(raw_nodes):
         where = f"{fid}.nodes[{i}]"
         if not isinstance(rn, dict):
@@ -284,6 +294,8 @@ def load(path: str | Path) -> SpecResult:
         prod = rn.get("produces", [])
         if prod and (not isinstance(prod, list) or not all(isinstance(x, str) for x in prod)):
             _err(errors, nid, "produces must be a list of paths")
+        elif len(prod) > MAX_PRODUCES:
+            _err(errors, nid, f"produces is too long (max {MAX_PRODUCES})")
         else:
             node.produces = prod or []
 
@@ -297,6 +309,10 @@ def load(path: str | Path) -> SpecResult:
                 warnings.append(f"{nid}.sandbox: unknown key '{k}'")
         if "net" in sb and sb["net"] not in ("none", "full"):
             _err(errors, nid, "sandbox.net must be 'none' or 'full'")
+        env_names = sb.get("env") or []
+        if not isinstance(env_names, list) or not all(
+                isinstance(x, str) and _ENV_NAME_RE.match(x) for x in env_names):
+            _err(errors, nid, "sandbox.env must be a list of env names [A-Za-z_][A-Za-z0-9_]*")
         node.sandbox = sb
 
         if kind == "script":
@@ -324,6 +340,9 @@ def load(path: str | Path) -> SpecResult:
             if brs is not None and not isinstance(brs, list):
                 _err(errors, nid, "'branches' must be a list of node-id chains")
                 brs = []
+            elif brs and len(brs) > MAX_BRANCH_CHAINS:
+                _err(errors, nid, f"too many branch chains (max {MAX_BRANCH_CHAINS})")
+                brs = brs[:MAX_BRANCH_CHAINS]
             brs = brs or []  # absent → derived from edges at run time
             seen_in_fork: set[str] = set()
             parsed: list[list[str]] = []
@@ -351,6 +370,9 @@ def load(path: str | Path) -> SpecResult:
     if not isinstance(raw_edges, list):
         _err(errors, fid, "'edges' must be a list of [from, to] pairs")
         raw_edges = []
+    elif len(raw_edges) > MAX_EDGES:
+        _err(errors, fid, f"too many edges (max {MAX_EDGES})")
+        raw_edges = raw_edges[:MAX_EDGES]
     branch_members = {
         n for nd in nodes.values() for br in nd.branches for n in br
     }

@@ -158,12 +158,21 @@ def create_app(cfg: Config) -> FastAPI:
     def _find_flow(fid: str) -> Path | None:
         return spec.find_flow(fid, cfg.flows_dir)
 
+    _MAX_SPEC = 512 * 1024  # flow specs are small; refuse blobs (memory bomb guard)
+
+    def _http_flow_ok(fid: str) -> bool:
+        # HTTP ids are pure slugs — find_flow also accepts fs paths (CLI use),
+        # which must not be reachable through the API.
+        return bool(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", fid))
+
     @app.get("/api/flows")
     def flows() -> dict:
         return {"flows": _all_flows()}
 
     @app.get("/api/flows/{fid}")
     def flow_detail(fid: str):
+        if not _http_flow_ok(fid):
+            return JSONResponse({"error": "invalid flow id"}, 400)
         p = _find_flow(fid)
         if not p:
             return JSONResponse({"error": "flow not found"}, 404)
@@ -187,12 +196,16 @@ def create_app(cfg: Config) -> FastAPI:
     @app.put("/api/flows/{fid}")
     def flow_save(fid: str, body: FlowBody):
         import yaml as _yaml
+        if not _http_flow_ok(fid):
+            return JSONResponse({"error": "invalid flow id"}, 400)
         if body.flow is not None:
             text = _yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
         elif body.yaml:
             text = body.yaml
         else:
             return JSONResponse({"error": "send {yaml} or {flow}"}, 400)
+        if len(text) > _MAX_SPEC:
+            return JSONResponse({"error": "spec too large"}, 413)
         tmp = cfg.flows_dir / f".{fid}.tmp.yaml"
         cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text)
@@ -208,6 +221,8 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.delete("/api/flows/{fid}")
     def flow_delete(fid: str):
+        if not _http_flow_ok(fid):
+            return JSONResponse({"error": "invalid flow id"}, 400)
         for f in cfg.flows_dir.glob("*.y*ml"):
             r = spec.load(f)
             if r.flow and r.flow.id == fid:
@@ -220,6 +235,8 @@ def create_app(cfg: Config) -> FastAPI:
         import yaml as _yaml
         text = (_yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
                 if body.flow is not None else (body.yaml or ""))
+        if len(text) > _MAX_SPEC:
+            return JSONResponse({"error": "spec too large"}, 413)
         tmp = cfg.flows_dir / ".validate-tmp.yaml"
         cfg.flows_dir.mkdir(parents=True, exist_ok=True)
         tmp.write_text(text)
@@ -229,6 +246,8 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/api/flows/{fid}/run")
     def flow_run(fid: str):
+        if not _http_flow_ok(fid):
+            return JSONResponse({"error": "invalid flow id"}, 400)
         p = _find_flow(fid)
         if not p:
             return JSONResponse({"error": "flow not found"}, 404)
@@ -244,6 +263,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/runs")
     def runs(limit: int = 50) -> dict:
+        limit = max(1, min(limit, 500))
         return {"runs": db.list_runs(limit), "active": mgr.active()}
 
     @app.get("/api/runs/{run_id}")
@@ -264,6 +284,10 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/runs/{run_id}/logs/{node_id}")
     def run_log(run_id: str, node_id: str, offset: int = 0):
+        if not (re.fullmatch(r"[a-zA-Z0-9_-]+", run_id)
+                and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", node_id)):
+            return JSONResponse({"error": "invalid run/node id"}, 400)
+        offset = max(0, offset)
         p = cfg.runs_dir / run_id / "logs" / f"{node_id}.log"
         if not p.exists():
             return JSONResponse({"error": "no such log"}, 404)
