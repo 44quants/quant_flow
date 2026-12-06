@@ -290,15 +290,15 @@ export class Graph {
         let subHtml;
         if (n.kind === 'agent') {
           const L = wrapSub((n.props?.model || 'no model').replace('ollama/', ''));
-          subHtml = L.length === 1 ? `<text class="sub" x="10" y="60">${esc(L[0])}</text>`
-            : `<text class="sub" x="10" y="56">${esc(L[0])}<tspan x="10" dy="11">${esc(L[1])}</tspan></text>`;
+          subHtml = L.length === 1 ? `<text class="sub" x="10" y="62">${esc(L[0])}</text>`
+            : `<text class="sub" x="10" y="58">${esc(L[0])}<tspan x="10" dy="11">${esc(L[1])}</tspan></text>`;
         } else {
-          subHtml = `<text class="sub" x="10" y="60">${esc((n.props?.run || 'script').split('\n')[0].slice(0, 30))}</text>`;
+          subHtml = `<text class="sub" x="10" y="62">${esc((n.props?.run || 'script').split('\n')[0].slice(0, 30))}</text>`;
         }
         // header icon, right side: agent → robot head (3 "brain dots" pulse when
         // running); script → two gears (counter-spin when running). The animated
         // shapes sit in nested <g>s so CSS transform never fights the translate.
-        const bot = `<g transform="translate(146,0.5)"><g class="bot">
+        const bot = `<g transform="translate(146,2.5)"><g class="bot">
           <path d="M9.5 5V3" class="bot-ant"/><circle cx="9.5" cy="1.6" r="1.7" class="bot-tip"/>
           <rect x="0" y="5" width="19" height="15.6" rx="4.6" class="bot-head"/>
           <circle class="bd b1" cx="4.9" cy="12.8" r="1.8"/><circle class="bd b2" cx="9.5" cy="12.8" r="1.8"/><circle class="bd b3" cx="14.1" cy="12.8" r="1.8"/>
@@ -311,12 +311,12 @@ export class Graph {
           <circle class="gb" r="${r}"/><circle class="gh" r="${r * 0.36}"/>
         </g></g>`;
         const icon = n.kind === 'agent' ? bot
-          : gear('translate(149,11.5)', 'g1', 4.6) + gear('translate(159.7,13.7)', 'g2', 3.1);
+          : gear('translate(149,13.4)', 'g1', 4.6) + gear('translate(159.7,14.9)', 'g2', 3.1);
         g.innerHTML = `
           <rect class="body" width="${n.w}" height="${n.h}" rx="10"/>
-          <rect width="${n.w}" height="22" rx="10" fill="#ffffff08"/>
-          <text class="hdr" x="10" y="15">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>${icon}
-          <text class="title" x="10" y="42">${esc(title)}</text>${subHtml}`;
+          <rect width="${n.w}" height="26" rx="10" fill="#ffffff08"/>
+          <text class="hdr" x="10" y="17">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>${icon}
+          <text class="title" x="10" y="44">${esc(title)}</text>${subHtml}`;
       }
       // sockets — in/out sit on the node's flow-facing sides (_layoutPorts)
       if (n.kind !== 'start') {
