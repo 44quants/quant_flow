@@ -135,6 +135,17 @@ a.fcard { text-decoration: none; color: inherit; }
 .scard-next { font-size: 11px; color: var(--dim); margin-top: 12px; }
 .scard-next b { color: var(--txt); font-weight: 600; }
 .scard-empty { color: var(--dim); }
+/* empty states — watermark mark + quiet copy (same pattern as QuantSieve) */
+.empty-state { position: relative; overflow: hidden; text-align: center;
+  padding: 64px 24px 56px; }
+.empty-state .empty-mark { position: absolute; right: -46px; bottom: -52px;
+  width: 240px; height: 240px; opacity: .055; pointer-events: none;
+  filter: saturate(.4); }
+.empty-state .empty-title { font-size: 17px; font-weight: 600;
+  letter-spacing: .4px; margin-bottom: 6px; color: var(--txt); }
+.empty-state .meta { max-width: 460px; margin: 0 auto; line-height: 1.55;
+  font-size: 12.5px; }
+.empty-state .meta code { font-family: var(--mono); color: var(--accent); }
 
 /* runs */
 .rtable { width: 100%; border-collapse: collapse; }

@@ -497,7 +497,9 @@ async function viewSchedule() {
           ? `next fire <b>${esc(s.next_fire.slice(0, 19).replace('T', ' '))}</b> <span class="muted">· ${esc(relTime(s.next_fire))}</span>`
           : '<span class="muted">no upcoming fire — check the cron expression</span>'}</div>
       </a>`).join('')}</div>`
-      : `<div class="fcard scard-empty"><h3>nothing scheduled yet</h3>
+      : `<div class="fcard scard-empty empty-state">
+         <img class="empty-mark" src="/static/logo.svg" alt="">
+         <div class="empty-title">nothing scheduled yet</div>
          <div class="meta">add a cron line to a flow spec, e.g. <code>schedule: "0 7 * * *"</code> for daily at 07:00 — the daemon picks it up on the next scheduler tick</div></div>`}</div>`;
 }
 
