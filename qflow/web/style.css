@@ -295,6 +295,29 @@ a.fcard { text-decoration: none; color: inherit; }
 .node.fork .body, .node.join .body { fill: var(--node-bar); }
 .node.term .body { fill: var(--bg2); stroke: var(--line); }
 /* run-state aura */
+/* node header icons — idle dim; alive on .running */
+.node .bot-head { fill: none; stroke: var(--dim); stroke-width: 1; }
+.node .bot-ant, .node .bot-tip { stroke: var(--dim); stroke-width: 1; fill: var(--dim); }
+.node .bd { fill: var(--dim); opacity: .55; }
+.node .gear { transform-box: fill-box; transform-origin: center; }
+.node .gear rect, .node .gear .gb { fill: var(--dim); }
+.node .gear .gh { fill: var(--node-script); }
+.node.agent .hdr { fill: var(--cyan); opacity: .75; }
+.node.agent .bot-head, .node.agent .bot-ant { stroke: #3a6f96; }
+.node.agent .bot-tip, .node.agent .bd { fill: #3a6f96; }
+.node.agent.running .hdr, .node.agent.running .bd { opacity: 1; }
+.node.running .bd { fill: var(--cyan); animation: braindot 1.15s ease-in-out infinite; }
+.node.running .bd.b2 { animation-delay: .18s; }
+.node.running .bd.b3 { animation-delay: .36s; }
+.node.running .bot-tip { fill: var(--cyan); animation: braindot 1.15s ease-in-out infinite .55s; }
+.node.running .gear rect, .node.running .gear .gb { fill: var(--cyan); }
+.node.running .gear.g1 { animation: qfspin 2.8s linear infinite; }
+.node.running .gear.g2 { animation: qfspin 2.8s linear infinite reverse; }
+@keyframes braindot { 0%, 100% { opacity: .3; } 40% { opacity: 1; } }
+@keyframes qfspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .node.running .bd, .node.running .bot-tip, .node.running .gear { animation: none; }
+}
 .node.running .body { stroke: var(--cyan); stroke-width: 2; filter: drop-shadow(0 0 8px #4fd6e880); }
 .node.done .body { stroke: var(--green); }
 .node.failed .body { stroke: var(--red); }

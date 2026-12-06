@@ -275,16 +275,48 @@ export class Graph {
           <rect class="body" width="${n.w}" height="${n.h}" rx="4"/>
           <text class="fork-label" x="${n.w / 2}" y="${n.h + 14}" text-anchor="middle">${n.kind}${n.kind === 'fork' ? ' ▸▸▸' : ' ▸▸▮'}</text>`;
       } else {
-        const title = n.props?.name || n.id;
-        const sub = n.kind === 'agent'
-          ? (n.props?.model || 'no model').replace('ollama/', '')
-          : (n.props?.run || 'script').split('\n')[0].slice(0, 26);
+        const title = (n.props?.name || n.id).slice(0, 30);
+        // the sub line: agent = model (wrapped to 2 lines at / : - _ boundaries),
+        // script = first run line. Middle-truncate when even line 2 overflows.
+        const wrapSub = (s, max = 30) => {
+          if (s.length <= max) return [s];
+          const cut = Math.max(s.slice(0, max + 1).lastIndexOf('/'), s.slice(0, max + 1).lastIndexOf(':'),
+            s.slice(0, max + 1).lastIndexOf('-'), s.slice(0, max + 1).lastIndexOf('_'));
+          const l1 = cut > 6 ? s.slice(0, cut + 1) : s.slice(0, max);
+          let l2 = s.slice(l1.length);
+          if (l2.length > max) l2 = l2.slice(0, 14) + '(…)' + l2.slice(-11);
+          return [l1, l2];
+        };
+        let subHtml;
+        if (n.kind === 'agent') {
+          const L = wrapSub((n.props?.model || 'no model').replace('ollama/', ''));
+          subHtml = L.length === 1 ? `<text class="sub" x="10" y="48">${esc(L[0])}</text>`
+            : `<text class="sub" x="10" y="43">${esc(L[0])}<tspan x="10" dy="10">${esc(L[1])}</tspan></text>`;
+        } else {
+          subHtml = `<text class="sub" x="10" y="48">${esc((n.props?.run || 'script').split('\n')[0].slice(0, 30))}</text>`;
+        }
+        // header icon, right side: agent → robot head (3 "brain dots" pulse when
+        // running); script → two gears (counter-spin when running). The animated
+        // shapes sit in nested <g>s so CSS transform never fights the translate.
+        const bot = `<g transform="translate(149,2)"><g class="bot">
+          <path d="M6.5 1.6v1.4" class="bot-ant"/><circle cx="6.5" cy="0.8" r="1" class="bot-tip"/>
+          <rect x="0" y="3" width="13" height="10.4" rx="3.4" class="bot-head"/>
+          <circle class="bd b1" cx="3.4" cy="8.2" r="1.15"/><circle class="bd b2" cx="6.5" cy="8.2" r="1.15"/><circle class="bd b3" cx="9.6" cy="8.2" r="1.15"/>
+        </g></g>`;
+        const gear = (t, cls, r) => `<g transform="${t}"><g class="gear ${cls}">
+          <rect x="${-r - 1.5}" y="-1" width="${(r + 1.5) * 2}" height="2" rx="1"/>
+          <rect x="${-r - 1.5}" y="-1" width="${(r + 1.5) * 2}" height="2" rx="1" transform="rotate(45)"/>
+          <rect x="${-r - 1.5}" y="-1" width="${(r + 1.5) * 2}" height="2" rx="1" transform="rotate(90)"/>
+          <rect x="${-r - 1.5}" y="-1" width="${(r + 1.5) * 2}" height="2" rx="1" transform="rotate(135)"/>
+          <circle class="gb" r="${r}"/><circle class="gh" r="${r * 0.36}"/>
+        </g></g>`;
+        const icon = n.kind === 'agent' ? bot
+          : gear('translate(146,8.2)', 'g1', 3.1) + gear('translate(155.6,9.4)', 'g2', 2.15);
         g.innerHTML = `
           <rect class="body" width="${n.w}" height="${n.h}" rx="10"/>
           <rect width="${n.w}" height="16" rx="10" fill="#ffffff08"/>
-          <text class="hdr" x="10" y="12">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>
-          <text class="title" x="10" y="32">${esc(title)}</text>
-          <text class="sub" x="10" y="48">${esc(sub)}</text>`;
+          <text class="hdr" x="10" y="12">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>${icon}
+          <text class="title" x="10" y="32">${esc(title)}</text>${subHtml}`;
       }
       // sockets — in/out sit on the node's flow-facing sides (_layoutPorts)
       if (n.kind !== 'start') {
