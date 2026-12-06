@@ -297,6 +297,7 @@ a.fcard { text-decoration: none; color: inherit; }
 /* run-state aura */
 /* node header icons — idle dim; alive on .running */
 .node .bot-head { fill: none; stroke: var(--dim); stroke-width: 1; }
+.node .bot-ear { fill: var(--dim); }
 .node .bot-ant, .node .bot-tip { stroke: var(--dim); stroke-width: 1; fill: var(--dim); }
 .node .bd { fill: var(--dim); opacity: .55; }
 .node .gear { transform-box: fill-box; transform-origin: center; }
@@ -304,8 +305,10 @@ a.fcard { text-decoration: none; color: inherit; }
 .node .gear .gh { fill: var(--node-script); }
 .node.agent .hdr { fill: var(--cyan); opacity: .75; }
 .node.agent .bot-head, .node.agent .bot-ant { stroke: #3a6f96; }
-.node.agent .bot-tip, .node.agent .bd { fill: #3a6f96; }
+.node.agent .bot-tip, .node.agent .bd, .node.agent .bot-ear { fill: #3a6f96; }
 .node.agent.running .hdr, .node.agent.running .bd { opacity: 1; }
+.node.agent.running .bot-head, .node.agent.running .bot-ant { stroke: var(--cyan); }
+.node.agent.running .bot-ear { fill: var(--cyan); }
 .node.running .bd { fill: var(--cyan); animation: braindot 1.15s ease-in-out infinite; }
 .node.running .bd.b2 { animation-delay: .18s; }
 .node.running .bd.b3 { animation-delay: .36s; }
