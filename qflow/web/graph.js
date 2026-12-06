@@ -298,8 +298,8 @@ export class Graph {
         // header icon, right side: agent → robot head (3 "brain dots" pulse when
         // running); script → two gears (counter-spin when running). The animated
         // shapes sit in nested <g>s so CSS transform never fights the translate.
-        const bot = `<g transform="translate(146,2.5)"><g class="bot">
-          <path d="M9.5 5V3" class="bot-ant"/><circle cx="9.5" cy="1.6" r="1.7" class="bot-tip"/>
+        const bot = `<g transform="translate(146,3.8)"><g class="bot">
+          <path d="M9.5 5V3.4" class="bot-ant"/><circle cx="9.5" cy="2" r="1.4" class="bot-tip"/>
           <rect x="0" y="5" width="19" height="15.6" rx="4.6" class="bot-head"/>
           <circle class="bd b1" cx="4.9" cy="12.8" r="1.8"/><circle class="bd b2" cx="9.5" cy="12.8" r="1.8"/><circle class="bd b3" cx="14.1" cy="12.8" r="1.8"/>
         </g></g>`;
