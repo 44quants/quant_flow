@@ -47,6 +47,7 @@ function askConfirm({ title, msg, ok = 'confirm' }) {
 // lightweight bash highlighter — escape first, then one-pass tokenize
 const BASH_TOK = /(#[^\n]*)|("(?:[^"\\\n]|\\[\s\S])*")|('[^'\n]*')|(\$\{[^}\n]*\}|\$\(|\$[A-Za-z_]\w*|\$[\d!@#?*\-])|\b(if|then|elif|else|fi|for|while|until|do|done|case|esac|in|function|select|time|coproc|echo|cd|exit|return|export|local|readonly|declare|typeset|set|unset|shift|trap|source|eval|exec|let|read|test|true|false|umask|alias|unalias)\b|(\b\d+(?:\.\d+)?\b)/g;
 const BASH_CLS = ['tk-cm', 'tk-st', 'tk-st', 'tk-vr', 'tk-kw', 'tk-nm'];
+const fmtDur = ms => { const s = Math.round(ms / 1000); return s >= 60 ? `${(s / 60) | 0}m${s % 60}s` : `${s}s`; };
 function hlBash(src) {
   return esc(src).replace(BASH_TOK, (m, ...g) => {
     const i = g.findIndex(x => x != null && x === m);
@@ -105,13 +106,13 @@ async function viewFlows() {
     let live = {};
     try {
       const { runs } = await api.get('/api/runs');
-      for (const r of runs || []) if (r.status === 'running') live[r.flow_id] = r.id;
+      for (const r of runs || []) if (r.status === 'running') live[r.flow_id] = r;
     } catch { return; }
     for (const c of cards.children) {
-      const rid = live[c.dataset.flow], slot = c.querySelector('.live-slot');
+      const r = live[c.dataset.flow], slot = c.querySelector('.live-slot');
       if (!slot) continue;
-      slot.innerHTML = rid
-        ? `<a class="live-run" href="#/run/${rid}"><span class="pdot"></span>running · ${rid.slice(0, 8)}</a>` : '';
+      slot.innerHTML = r
+        ? `<a class="live-run" href="#/run/${r.id}"><span class="pdot"></span>running · ${fmtDur(Date.now() - Date.parse(r.created_at))}</a>` : '';
     }
   };
   $('#newflow').onclick = async () => {
@@ -135,10 +136,11 @@ async function viewRuns() {
     const { runs, active } = await api.get('/api/runs');
     const w = $('#rwrap');
     if (!runs.length) { w.innerHTML = '<p class="muted">no runs yet</p>'; return; }
-    w.innerHTML = `<table class="rtable"><tr><th>run</th><th>status</th><th>started</th><th>finished</th><th></th></tr>
+    w.innerHTML = `<table class="rtable"><tr><th>run</th><th>status</th><th>time</th><th>started</th><th>finished</th><th></th></tr>
       ${runs.map(r => `<tr>
         <td><a href="#/run/${r.id}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
         <td><span class="st ${r.status}">${r.status}</span></td>
+        <td class="rundur">${fmtDur((Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.created_at))}</td>
         <td>${r.created_at.slice(0, 19).replace('T', ' ')}</td>
         <td>${(r.finished_at || '—').slice(0, 19).replace('T', ' ')}</td>
         <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>` : ''}</td>
@@ -151,7 +153,8 @@ async function viewRuns() {
   };
   await paint();
   const es = subscribe(ev => { if (ev.type?.startsWith('run_') || ev.type === 'node_end') paint(); });
-  return () => es.close();
+  const tick = setInterval(paint, 5000);  // running rows: the time column ticks
+  return () => { es.close(); clearInterval(tick); };
 }
 
 async function viewRun(id) {
@@ -186,7 +189,6 @@ async function viewRun(id) {
     if (/\b(ok|success|done|completed|pushed|settled)\b/i.test(t)) return 'ok';
     return '';
   }
-  const fmtDur = ms => { const s = Math.round(ms / 1000); return s >= 60 ? `${(s / 60) | 0}m${s % 60}s` : `${s}s`; };
   function pushLn(cls, nid, text, ts) {
     const t = $('#trace'); if (!t) return;
     const time = ts || new Date().toTimeString().slice(0, 8);
