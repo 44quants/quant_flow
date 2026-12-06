@@ -1,4 +1,4 @@
-"""QuantFlow — intelligence in small doses.
+"""QuantFlow — local agents orchestration.
 
 Visual orchestration of small, local AI agents ("quants"): UML-style
 activity-diagram flows compiled to runnable, schedulable, sandboxed specs.
