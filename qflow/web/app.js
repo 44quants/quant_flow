@@ -591,9 +591,10 @@ async function viewEditor(fid) {
     if (!sel) {  // flow-level view: description (editable) + facts
       const kinds = {};
       for (const n of g.nodes.values()) if (n.kind !== 'start' && n.kind !== 'end') kinds[n.kind] = (kinds[n.kind] || 0) + 1;
+      pb.className = 'flowview';
       pb.innerHTML = `
         <div class="field"><label>flow</label><div class="fflow">${esc(flow.name)}</div></div>
-        <div class="field"><label>description</label><textarea id="pf-desc" rows="7" placeholder="what does this flow do?">${esc(flow.description || '')}</textarea></div>
+        <div class="field fdesc"><label>description</label><textarea id="pf-desc" placeholder="what does this flow do?">${esc(flow.description || '')}</textarea></div>
         <div class="fmeta">
           <div><span>id</span><b>${esc(flow.id)}</b></div>
           <div><span>nodes</span><b>${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(' · ') || '0'}</b></div>
@@ -605,6 +606,7 @@ async function viewEditor(fid) {
       return;
     }
     if (sel.type === 'edge') {
+      pb.className = '';
       pb.innerHTML = `<div class="field"><label>edge</label><div>${sel.a} → ${sel.b}</div></div>
         <div class="actions"><button class="go danger" id="del-edge">delete edge</button></div>`;
       $('#del-edge').onclick = () => { g.removeEdge(sel.a, sel.b); g.sel = null; g.render(); paintProps(null); };
@@ -612,6 +614,7 @@ async function viewEditor(fid) {
     }
     const n = g.nodes.get(sel.id);
     if (!n) { paintProps(null); return; }
+    pb.className = '';
     const p = n.props;
     if (n.kind === 'start' || n.kind === 'end') { pb.innerHTML = `<span class="muted">terminal ${n.kind}</span>`; return; }
     if (n.kind === 'fork' || n.kind === 'join') {

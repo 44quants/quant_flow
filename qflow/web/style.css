@@ -141,12 +141,15 @@ a.fcard { text-decoration: none; color: inherit; }
 .rtable .runsub { display: block; font-size: 10.5px; color: var(--dim); margin-top: 1px;
   font-family: var(--mono); }
 #pbody .fflow { font-weight: 600; color: var(--txt); }
+#pbody.flowview { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#pbody .fdesc { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#pbody .fdesc textarea { flex: 1; min-height: 80px; }
 #pbody .fmeta { margin-top: 14px; border-top: 1px solid var(--bg2); padding-top: 10px; }
 #pbody .fmeta > div { display: flex; justify-content: space-between; gap: 10px;
   font-size: 11px; padding: 2px 0; }
 #pbody .fmeta span { color: var(--dim); }
 #pbody .fmeta b { font-weight: 500; color: var(--txt); text-align: right; }
-#pbody #pf-desc { resize: vertical; }
+#pbody #pf-desc { resize: none; }
 .st { border-radius: 10px; padding: 1px 9px; font-size: 11px; }
 .st.completed, .st.done { color: var(--green); background: #4ade8015; }
 .st.failed { color: var(--red); background: #f8717115; }
@@ -203,7 +206,7 @@ a.fcard { text-decoration: none; color: inherit; }
   -webkit-user-select: none; cursor: all-scroll; }
 #props { background: var(--panel); border-left: 1px solid var(--line);
   padding: 14px; overflow-y: auto; font-size: 12px; width: 280px; min-width: 200px;
-  flex: none; position: relative; }
+  flex: none; position: relative; display: flex; flex-direction: column; }
 /* left-edge drag handle on resizable side panels (#props, #runlog) */
 .rsz { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px;
   cursor: col-resize; z-index: 6; }
