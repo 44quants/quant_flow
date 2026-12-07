@@ -4,59 +4,157 @@
 > composed into flows: visual, schedulable, sandboxed.
 
 Draw a UML-style activity diagram on a node-graph canvas → it becomes a
-runnable, schedulable flow. Nodes are `script` (bash) or `agent`
-(headless `opencode`), fanned out/in through `fork`/`join` bars, gated by
-VRAM budget and a bwrap sandbox. See `PLAN.md` for the design contract
-and `AGENTS.md` for agent-oriented driving.
+runnable flow. Nodes are `script` (bash), `agent` (headless `opencode`),
+or `notify`; everything runs sandboxed, one run at a time, launched by
+triggers (cron / file-watch / flow-chaining / webhooks) or a button.
 
 ## Requirements
 
 - Linux (Arch/Omarchy first), Python ≥ 3.12, [`uv`](https://docs.astral.sh/uv/)
 - `ollama` + `opencode` for agent nodes, `bubblewrap` + `nvidia-smi` for
   sandbox/GPU gates — `qflow doctor` checks them all
+- No GPU? Everything works except `agent` nodes — script flows are fine.
 
-## Install & run
+## Quick start — 5 minutes
 
 ```bash
 git clone <repo> && cd quant_flow
-uv run qflow doctor        # dependency check
-uv run qflow serve         # daemon → http://127.0.0.1:8400
+uv sync                        # install deps into .venv
+uv run qflow doctor            # sanity check — prints what's present/missing
+uv run qflow serve             # start the daemon
 ```
 
-Open the UI, draw or `+ new flow`, `▶ run`. Flows live in
-`~/.local/share/quantflow/flows/` — one generic store, nothing ships
-preinstalled. CLI mirrors the API: `qflow list|validate|run|runs|show|logs|
-stop|schedules|models|pull|export|new|edit|install|rm`.
+On first start the daemon prints two lines:
+
+```
+QuantFlow → http://127.0.0.1:8400
+login → http://127.0.0.1:8400/?token=0123abcd…
+```
+
+**Open the `login →` URL in your browser. You're in.** That's the whole
+login story.
+
+### The token — what you need to know
+
+QuantFlow is a localhost-only server protected by a single token —
+anyone with it can create and run flows, so treat it like a password.
+
+- It lives at `~/.config/quantflow/token` (auto-generated, chmod 600,
+  never committed). Lost it? `uv run qflow token` prints it + a fresh
+  login URL.
+- The browser stores it as a cookie after the first `?token=` login —
+  you won't type it again.
+- CLI commands (`qflow stop`, `qflow cancel`…) read the file
+  automatically. Scripts/agents use
+  `Authorization: Bearer $(cat ~/.config/quantflow/token)` or the
+  `QFLOW_TOKEN` env var.
+- Webhooks are the only exception — they use their own per-hook `?key=`.
+
+### Your first flow
+
+In the UI: **+ new flow** → drag a `script` node from the left palette →
+wire `● start` → node → `◎ end` → set `run: echo hello` → **save** → **▶ run**.
+
+Want it to fire by itself? Click the **● start** circle — the trigger
+editor opens. Pick `⏱ cron` → `daily at…` → set a time. Done — no cron
+syntax needed. Click **◎ end** to add notifications ("ping me when it
+finishes") — `desktop` pops a system notification, `webhook` POSTs to
+ntfy.sh/Gotify, `smtp` sends real email.
+
+Everything the UI does is plain YAML — this is the same flow:
+
+```yaml
+id: hello
+name: Hello
+triggers:
+  - kind: cron
+    expr: "0 7 * * *"     # daily at 07:00
+notify:
+  on: [completed, failed]
+  channels: [desktop]
+nodes:
+  - id: hi
+    kind: script
+    run: echo hello
+```
+
+Flows live in `~/.local/share/quantflow/flows/` — copy YAML in/out,
+that's it.
+
+## Keeping it running (production)
+
+`qflow serve` owns **everything**: triggers, the run queue,
+notifications, the UI. If it's down, nothing fires — so run it under
+systemd. A ready unit ships in `deploy/qflow.service`:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/qflow.service ~/.config/systemd/user/
+# edit ExecStart: fix the project path + your uv path (`which uv`)
+systemctl --user daemon-reload
+systemctl --user enable --now qflow
+loginctl enable-linger "$USER"   # REQUIRED — else it stops when you log out
+journalctl --user -u qflow -f    # logs
+```
+
+`enable-linger` is the step everyone forgets: without it the daemon
+dies at logout and overnight triggers silently never fire.
+
+**Another machine**: `git clone && uv sync && uv run qflow doctor &&
+uv run qflow serve`. Flows/secrets/token are per-machine
+(`~/.local/share/quantflow/`, `~/.config/quantflow/`) — move flows by
+copying YAML files or `PUT /api/flows/<id>`.
+
+## How launching works
+
+- **Triggers** (flow-level `triggers:`, OR semantics):
+  `cron`, `file` (glob watch), `flow` (fire when another flow's run
+  finishes — chains pipelines), `webhook` (keyed POST URL).
+- **Queue**: all launches go through a single FIFO lane — runs never
+  overlap (GPU safety). Pending runs show in **Runs** with a position
+  and a cancel button, and survive daemon restarts.
+- **Notifications** (`notify:`): sent by the daemon when a run ends —
+  `desktop`, `webhook`, `smtp`, `command`. `kind: notify` nodes ping
+  mid-flow.
+
+## Troubleshooting
+
+| symptom | fix |
+|---|---|
+| browser asks for a token | open the `login →` URL from `qflow serve` output, or `qflow token` |
+| `401 unauthorized` (curl) | add `-H "Authorization: Bearer $(cat ~/.config/quantflow/token)"` |
+| triggers don't fire | is the daemon up? `systemctl --user status qflow` / `journalctl --user -u qflow` |
+| "address already in use" | a daemon is already running — `qflow` CLI talks to it; kill it or pick `--port` |
+| agent nodes fail / VRAM | `qflow doctor`; something else may hold the GPU (`ollama ps`) |
+| secrets | `~/.config/quantflow/secrets.toml` — flat `NAME = "value"` lines, chmod 600 (`deploy/secrets.toml.example`) |
+
+CLI mirror: `qflow list|validate|run|runs|show|logs|stop|cancel|token|
+triggers|schedules|models|pull|export|new|edit|install|rm|doctor`.
+`qflow run` executes in-process (no queue/daemon coordination) — prefer
+the daemon for real work.
 
 ## Agent skill — `skills/quantflow/`
 
 `skills/quantflow/SKILL.md` teaches an agent to author, validate, install
 and run flows: the validate→install→run workflow, the spec reference, and
-the semantics that bite (fork branches vs edges, `on_fail` isolation,
-sandbox deny-defaults, secrets handling).
-
-Install it into your agent's skills directory — symlink keeps it synced
-with the repo:
+the semantics that bite. Install:
 
 ```bash
-# agents that read ~/.agents/skills (e.g. Devin)
-ln -s /path/to/quant_flow/skills/quantflow ~/.agents/skills/quantflow
-
-# Claude Code — global
-ln -s /path/to/quant_flow/skills/quantflow ~/.claude/skills/quantflow
-
-# or copy instead of linking if your agent doesn't follow symlinks
-cp -r skills/quantflow ~/.agents/skills/quantflow
+ln -s /path/to/quant_flow/skills/quantflow ~/.agents/skills/quantflow   # Devin
+ln -s /path/to/quant_flow/skills/quantflow ~/.claude/skills/quantflow   # Claude Code
+# or: cp -r skills/quantflow ~/.agents/skills/quantflow
 ```
 
-Agents that scan the repo directly (OpenCode, Cursor, plain `cat`) need
-no install — `AGENTS.md` points at the skill.
+Agents that scan the repo need no install — `AGENTS.md` points at it,
+and `GET /api/agent` is the machine-readable manifest.
 
 ## Layout
 
 ```
-qflow/            engine (executor, scheduler, vram, sandbox), spec,
-                  server (FastAPI + SSE), CLI, web/ (vanilla JS + SVG)
+qflow/            engine (executor, triggers, notify, vram, sandbox), spec,
+                  server (FastAPI + SSE + run queue + auth), CLI,
+                  web/ (vanilla JS + SVG)
+deploy/           systemd user unit for the daemon
 skills/quantflow/ agent skill (flow authoring playbook)
 AGENTS.md         driving QuantFlow headless — CLI/API reference
 PLAN.md           design contract

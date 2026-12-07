@@ -15,12 +15,19 @@ workflow, spec reference, and the semantics that bite.
 ## Orientation
 
 - **Server**: `uv run qflow serve` → `http://127.0.0.1:8400` (UI + API).
+  The daemon owns ALL launching: trigger engine, run queue, notifier,
+  webhook endpoint. Down = nothing fires.
+- **Auth**: every endpoint needs `Authorization: Bearer <token>` — the
+  token lives at `~/.config/quantflow/token` (auto-generated, `qflow token`
+  prints it; `QFLOW_TOKEN` env override). `/api/hooks` uses per-hook keys.
 - **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
 - **Flows**: YAML in `~/.local/share/quantflow/flows/` — the single store,
   generic per install. `PUT /api/flows/<id>` accepts `{yaml}` or
   `{flow: <spec object>}` — the canvas posts the latter.
 - **Runs**: SQLite `~/.local/share/quantflow/qflow.db`; workspaces at
-  `runs/<id>/{logs,artifacts,status.json}`; SSE stream `GET /api/events`.
+  `runs/<id>/{logs,artifacts,status.json,trigger.json}`; SSE stream
+  `GET /api/events`. Runs are QUEUED — `POST …/run` returns a `pending`
+  run_id that becomes `running` when the single lane frees.
 
 ## CLI
 
@@ -32,10 +39,13 @@ uv run qflow new / edit / install / rm  # flow write ops on the store
 uv run qflow run <id|file> -v        # foreground, streams node logs
 uv run qflow runs ; qflow show <id>  # history + per-node status/durations
 uv run qflow logs <run> <node> -n 50 # past-run node logs (ANSI-stripped)
-uv run qflow stop <run_id>           # kill-switch via daemon (process-group TERM→KILL)
+uv run qflow stop <run_id>           # kill a RUNNING run via daemon
+uv run qflow cancel <run_id>         # drop a PENDING run from the queue
+uv run qflow token                   # daemon auth token + login URL
+uv run qflow triggers                # every trigger across flows + next fire
 uv run qflow schedules ; qflow models ; qflow pull <model>
 uv run qflow export <id> -o f.sh     # standalone bash (parallel + bwrap inlined)
-uv run qflow serve                   # daemon: engine + scheduler + UI :8400
+uv run qflow serve                   # daemon: engine + triggers + queue + UI :8400
 
 NOTE: `qflow run` executes in-process — no daemon coordination (VRAM gate,
 scheduler, kill-switch don't apply). Prefer the daemon for real work.
@@ -44,21 +54,44 @@ scheduler, kill-switch don't apply). Prefer the daemon for real work.
 ## API essentials
 
 ```bash
-curl :8400/api/flows                      # list (all flows in the store)
-curl -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
-curl -X POST :8400/api/flows/<id>/run     # → {"run_id": ...}
-curl :8400/api/runs | :8400/api/runs/<id> # status + per-node results
-curl -X POST :8400/api/runs/<id>/stop
-curl :8400/api/models | :8400/api/vram | :8400/api/schedules
-curl -N :8400/api/events                  # SSE: node_start/node_end/log/run_done
+TOKEN=$(cat ~/.config/quantflow/token)    # or `qflow token`
+H="Authorization: Bearer $TOKEN"
+curl -H "$H" :8400/api/flows              # list (all flows in the store)
+curl -H "$H" -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
+curl -H "$H" -X POST :8400/api/flows/<id>/run     # → {"run_id": ..., "position": n}
+curl -H "$H" :8400/api/runs | :8400/api/runs/<id> # status + per-node results
+curl -H "$H" -X POST :8400/api/runs/<id>/stop     # running → aborted
+curl -H "$H" -X POST :8400/api/runs/<id>/cancel   # pending → cancelled
+curl -H "$H" :8400/api/triggers             # all triggers + next/last fire
+curl -H "$H" -X POST :8400/api/triggers/fire -d '{"flow":"<id>","idx":0}'
+curl -X POST ':8400/api/hooks/<flow>/<name>?key=<hook_key>' -d '{...}'  # no Bearer
+curl -H "$H" ':8400/api/cron/preview?expr=0%207%20*%20*%20*'
+curl -H "$H" :8400/api/models | :8400/api/vram | :8400/api/schedules
+curl -H "$H" :8400/api/secrets            # names only; PUT {name,value} write-once
+curl -N -H "$H" :8400/api/events          # SSE: node_*/log/run_done/queue/trigger_fire
 ```
 
 ## Flow spec essentials
 
 Node kinds: `script` (shell `run:`), `agent` (headless
-`opencode run --agent X --auto --model M`), `fork`/`join` (parallel bars;
+`opencode run --agent X --auto --model M`), `notify` (mid-flow ping:
+`channel: desktop|webhook|command`, `message:` supports `{flow} {run_id}
+{node} {status} {trigger}`), `fork`/`join` (parallel bars;
 declared `branches:` chains or edge fan-out), `start`/`end` virtual
 terminals. `x`/`y` = canvas positions, ignored by the engine.
+
+Flow-level `triggers:` — OR semantics, daemon-only; kinds
+`cron{expr}`, `file{glob|globs|paths, debounce_s}`,
+`flow{flow, status, pass_artifacts}`, `webhook{name}`; common
+`enabled`, `cooldown_s`. `schedule:` = legacy alias for one cron trigger.
+Fire payload → `status.json` + `trigger.json` + `QFLOW_TRIGGER_*` env
+(KIND/NAME/FLOW/RUN/RUN_DIR/JSON).
+
+Flow-level `notify:` — daemon-sent on run end:
+`{on: [completed|failed|aborted], channels: [...], message: <template>}`;
+channels `desktop`, `webhook: <url>` or `{type: webhook, url}`,
+`command: <run>` / `{type: command, run}`, `{type: smtp, to, host, port,
+user, password_secret}` (smtp password = secrets.toml name, daemon-side).
 
 Execution is currently sequential: `parallel: true` on a fork is ignored
 (the run logs a note) and fork `branches:` chains run one at a time —
@@ -73,16 +106,24 @@ Sandbox (bwrap, strict by default): ro filesystem except workdir + run dir,
 `net: none` (agent nodes get `net: full`), clean env, own PID ns, tmpfs /tmp.
 Per-node exceptions under `sandbox:`: `net: full`, `write: [paths]`,
 `read: [paths]`, `env: [names]` (values from
-`~/.config/quantflow/secrets.toml`, never in YAML), `tools: [names]`,
-`open: true` (escape hatch).
+`~/.config/quantflow/secrets.toml` ONLY — no daemon-env fallback),
+`show: [paths]` (un-mask a hidden credential path), `tools: [names]`,
+`open: true` (escape hatch). Credential dirs (`~/.ssh`, `~/.gnupg`,
+`~/.aws`, `~/.config/quantflow`, keyrings) are tmpfs-masked inside the
+sandbox — even `net: full` nodes can't read them. `env:` + `net: full`
+on one node = validator warning (exfiltration vector).
 
 VRAM: flow `vram_gb` budget (omit = auto-detect via nvidia-smi; must be
 >0 if set); fork
 validation Σ branch peaks ≤ budget; runtime free-check before concurrent
 levels; `on_vram: fail|warn`.
 
-Scheduler: `schedule: "<cron>"` in the spec; daemon thread fires runs
-(overlap = skip); `/api/schedules` shows next_fire.
+Triggers & queue: the daemon evaluates `triggers:` (15s tick) and owns a
+global FIFO run queue — runs never overlap (GPU safety). Non-manual
+trigger fires dedup if the flow is already pending/running.
+`/api/triggers` lists all + next_fire; `/api/schedules` = back-compat
+cron view. Deployment for real machines: systemd user unit in
+`deploy/qflow.service` + `loginctl enable-linger` (see README §Deployment).
 
 ## Conventions
 

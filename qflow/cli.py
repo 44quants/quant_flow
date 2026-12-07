@@ -11,10 +11,13 @@
     qflow show <run_id>           run detail: per-node status + durations
     qflow logs <run_id> <node>    print a node's log
     qflow stop <run_id>           abort a running run (daemon must be up)
+    qflow cancel <run_id>         drop a queued (pending) run (daemon must be up)
     qflow schedules               flows with a cron + next fire
+    qflow triggers                every flow trigger (cron/file/flow/webhook)
     qflow models                  models on the ollama host
     qflow pull <model>            pull a model via ollama
     qflow export <id|file>        compile a flow to standalone bash
+    qflow token                   print the daemon auth token + login URL
     qflow doctor                  check system deps (bwrap, opencode, ollama, GPU)
 """
 from __future__ import annotations
@@ -31,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, load
+from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, ensure_token, load
 from .db import DB
 from .engine.executor import run_flow
 
@@ -57,7 +60,14 @@ def _resolve(ref: str) -> Path:
 
 def _status_color(status: str) -> str:
     return {"completed": "green", "done": "green", "failed": "red",
-            "running": "cyan", "skipped": "dim", "aborted": "yellow"}.get(status, "")
+            "running": "cyan", "skipped": "dim", "aborted": "yellow",
+            "pending": "magenta", "cancelled": "dim"}.get(status, "")
+
+
+def _api_headers() -> dict:
+    """Daemon auth — token file, QFLOW_TOKEN env wins."""
+    tok = os.environ.get("QFLOW_TOKEN") or ensure_token(CONF_DIR)
+    return {"Authorization": f"Bearer {tok}"}
 
 
 @app.command()
@@ -137,6 +147,8 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
                 err_console.print(f"[red]run {ev['run_id']} → failed[/] {ev.get('error', '')}")
 
     res = run_flow(flow, _db(), RUNS_DIR, CONF_DIR, emit=emit)
+    from .engine import notify
+    notify.run_done(flow, res, CONF_DIR, emit)
     if res["status"] != "completed":
         raise typer.Exit(1)
 
@@ -148,10 +160,11 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
     if not rows:
         console.print("[dim]no runs yet[/]")
         return
-    t = Table("run", "flow", "status", "started", "finished", box=None)
+    t = Table("run", "flow", "status", "trigger", "started", "finished", box=None)
     for r in rows:
-        color = {"completed": "green", "failed": "red", "running": "cyan"}.get(r["status"], "")
-        t.add_row(r["id"], r["flow_id"], f"[{color}]{r['status']}[/]",
+        t.add_row(r["id"], r["flow_id"],
+                  f"[{_status_color(r['status'])}]{r['status']}[/]",
+                  r.get("trigger") or "manual",
                   r["created_at"][:19], (r.get("finished_at") or "—")[:19])
     console.print(t)
 
@@ -261,29 +274,94 @@ def stop(run_id: str = typer.Argument(..., help="run id to abort (daemon must be
     import httpx
     cfg = load()
     try:
-        r = httpx.post(f"http://127.0.0.1:{cfg.port}/api/runs/{run_id}/stop", timeout=5)
+        r = httpx.post(f"http://127.0.0.1:{cfg.port}/api/runs/{run_id}/stop",
+                       headers=_api_headers(), timeout=5)
+        if r.status_code == 401:
+            err_console.print("[red]unauthorized[/] — check `qflow token`")
+            raise typer.Exit(1)
         ok = r.json().get("ok")
         console.print(f"[{'green' if ok else 'red'}]{'stopped' if ok else 'not running'}[/] {run_id}")
+    except typer.Exit:
+        raise
     except Exception as e:
         err_console.print(f"[red]daemon unreachable[/] — {e}")
         raise typer.Exit(1)
 
 
 @app.command()
+def cancel(run_id: str = typer.Argument(..., help="queued run id to drop (daemon must be up)")):
+    """Cancel a pending (queued) run via the daemon API."""
+    import httpx
+    cfg = load()
+    try:
+        r = httpx.post(f"http://127.0.0.1:{cfg.port}/api/runs/{run_id}/cancel",
+                       headers=_api_headers(), timeout=5)
+        if r.status_code == 401:
+            err_console.print("[red]unauthorized[/] — check `qflow token`")
+            raise typer.Exit(1)
+        if r.json().get("ok"):
+            console.print(f"[green]cancelled[/] {run_id}")
+        else:
+            err_console.print(f"[red]not pending[/] {run_id} — use 'qflow stop' for a running run")
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
+    except Exception as e:
+        err_console.print(f"[red]daemon unreachable[/] — {e}")
+        raise typer.Exit(1)
+
+
+@app.command()
+def token():
+    """Print the daemon auth token + a ready login URL."""
+    cfg = load()
+    tok = ensure_token(CONF_DIR)
+    console.print(f"[bold]token[/] {tok}")
+    console.print(f"[bold]login[/] http://127.0.0.1:{cfg.port}/?token={tok}")
+    console.print("[dim]API: Authorization: Bearer <token> — env override: QFLOW_TOKEN[/]")
+
+
+@app.command()
 def schedules():
-    """Flows with a cron schedule and their next fire."""
-    from .engine.scheduler import next_fire
+    """Flows with a cron trigger and their next fire."""
+    from .engine.triggers import next_fire, summarize
     t = Table("flow", "cron", "next fire", box=None)
     found = False
     for f in _all_flow_files():
         r = spec.load(f)
-        if not r.flow or not r.flow.schedule:
+        if not r.flow:
             continue
-        found = True
-        nf = next_fire(r.flow.schedule)
-        t.add_row(r.flow.id, r.flow.schedule, (nf or "invalid cron")[:19].replace("T", " "))
+        for tr in r.flow.triggers:
+            if tr["kind"] != "cron":
+                continue
+            found = True
+            nf = next_fire(tr.get("expr", ""))
+            t.add_row(r.flow.id, tr.get("expr", ""),
+                      (nf or "invalid cron")[:19].replace("T", " "))
     if not found:
-        console.print('[dim]no scheduled flows — add a "schedule:" cron line to a spec[/]')
+        console.print('[dim]no scheduled flows — add a "schedule:" line or a triggers: cron entry[/]')
+        return
+    console.print(t)
+
+
+@app.command()
+def triggers():
+    """Every trigger across all flows (cron/file/flow/webhook)."""
+    from .engine.triggers import next_fire, summarize
+    t = Table("flow", "#", "kind", "trigger", "next fire", "enabled", box=None)
+    found = False
+    for f in _all_flow_files():
+        r = spec.load(f)
+        if not r.flow:
+            continue
+        for i, tr in enumerate(r.flow.triggers):
+            found = True
+            nf = next_fire(tr["expr"]) if tr["kind"] == "cron" else None
+            t.add_row(r.flow.id, str(i), tr["kind"], summarize(tr),
+                      (nf or "—")[:19].replace("T", " "),
+                      "yes" if tr.get("enabled", True) else "[dim]off[/]")
+    if not found:
+        console.print("[dim]no triggers — add 'triggers:' to a flow spec or select the start ● in the editor[/]")
         return
     console.print(t)
 
@@ -410,6 +488,7 @@ def doctor():
         ("nvidia-smi", "nvidia-smi", "VRAM auto-detect"),
         ("node", "node", "common script-node runtime"),
         ("git", "git", "common script-node tool"),
+        ("notify-send", "notify-send", "desktop notify channel"),
     ]
     t = Table("tool", "present", "needed for", box=None)
     for label, exe, why in checks:
@@ -424,6 +503,17 @@ def doctor():
             t.add_row("VRAM total", f"[green]{tot / 1024:.0f} GB[/]", "nvidia-smi")
     except Exception:
         pass
+    # credential hygiene — the secrets store must be owner-only
+    sec = CONF_DIR / "secrets.toml"
+    if sec.exists():
+        mode = sec.stat().st_mode & 0o777
+        ok = mode & 0o077 == 0
+        t.add_row("secrets.toml perms",
+                  "[green]600[/]" if ok else f"[red]{mode:03o} — chmod 600 it[/]",
+                  "node env secrets")
+    tok = CONF_DIR / "token"
+    t.add_row("daemon token", "[green]present[/]" if tok.exists() else "[dim]first serve[/]",
+              "API/UI auth")
     console.print(t)
 
 

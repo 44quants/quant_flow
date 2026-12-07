@@ -11,10 +11,12 @@ export class Graph {
     svg.classList.toggle('ro', !this.editable);  // read-only: click not drag
     this.onSelect = opts.onSelect || (() => {});
     this.onChange = opts.onChange || (() => {});
+    this.onUserView = opts.onUserView || (() => {});  // user took the camera (pan/zoom/minimap)
     this.nodes = new Map();   // id -> {id,kind,x,y,w,h,props}
     this.edges = [];          // [{a,b}]
     this.view = { tx: 60, ty: 60, s: 1 };
     this.state = {};          // node_id -> run status (run view)
+    this.decor = { start: [], end: [] };  // label chips on terminals
     this.sel = null;          // {type:'node'|'edge', ...}
     this._pointers = new Map();
     this._mode = null;
@@ -53,6 +55,9 @@ export class Graph {
   }
   setNodeState(id, st) { this.state[id] = st; this.render(); }
   clearState() { this.state = {}; this.render(); }
+  // trigger/notify chips pinned to the start/end terminals — labels only,
+  // the terminal itself stays the selectable/editing handle
+  setDecor(which, items) { this.decor[which] = items || []; this.render(); }
 
   // ---------------- spec <-> graph ----------------
   loadSpec(f) {
@@ -60,11 +65,10 @@ export class Graph {
     for (const n of f.nodes || []) {
       this.addNodeSilent(n.id, n.kind, n.x, n.y, { ...n });
     }
-    let hasStart = false, hasEnd = false;
     for (const [a, b] of f.edges || []) {
       let ea = a, eb = b;
-      if (a === 'start') { hasStart = true; ea = '__start'; }
-      if (b === 'end') { hasEnd = true; eb = '__end'; }
+      if (a === 'start') ea = '__start';
+      if (b === 'end') eb = '__end';
       this.edges.push({ a: ea, b: eb });
     }
     // declared fork branches render as chain edges — flagged virtual so
@@ -82,10 +86,10 @@ export class Graph {
       }
     }
     const lay = f.layout || {};
-    if (hasStart || !this.edges.length)
-      this.addNodeSilent('__start', 'start', lay.start?.x, lay.start?.y);
-    if (hasEnd)
-      this.addNodeSilent('__end', 'end', lay.end?.x, lay.end?.y);
+    // terminals always render — ● anchors trigger decor/editors, ◎ anchors
+    // notify decor/editors; an unwired ◎ simply carries no edge on save
+    this.addNodeSilent('__start', 'start', lay.start?.x, lay.start?.y);
+    this.addNodeSilent('__end', 'end', lay.end?.x, lay.end?.y);
     const unpositioned = [...this.nodes.values()].filter(n => n.kind !== 'start' && n.kind !== 'end');
     if (unpositioned.length && !unpositioned.some(n => n.x || n.y)) this.autoLayout();
     else {
@@ -141,8 +145,9 @@ export class Graph {
       const pick = last && (succ[last] || []).find(m => r.includes(m)) || r[0];
       placed.add(pick); order.push(pick);
     }
-    // terminals read better at the tail of the snake
-    order.sort((a, b) => (this.nodes.get(a).kind === 'end') - (this.nodes.get(b).kind === 'end'));
+    // terminals flank the snake — ● leads, ◎ trails
+    const rank = id => ({ start: 0, end: 2 })[this.nodes.get(id).kind] ?? 1;
+    order.sort((a, b) => rank(a) - rank(b));
 
     const n = order.length, cols = Math.max(1, Math.ceil(Math.sqrt(n * 1.4)));
     const CW = NODE_W + 80, CH = NODE_H + 70;
@@ -209,17 +214,23 @@ export class Graph {
     const NS = 'http://www.w3.org/2000/svg';
     this.svg.innerHTML = '';
     const defs = document.createElementNS(NS, 'defs');
+    // subtle 28px dot lattice — pans/zooms with the graph, doubles as an
+    // alignment aid
     defs.innerHTML = `
       <pattern id="qf-dots" width="28" height="28" patternUnits="userSpaceOnUse">
-        <circle cx="1.4" cy="1.4" r="1.4" fill="var(--grid-dot)"/>
+        <circle cx="14" cy="14" r="1.2" fill="var(--grid-dot)"/>
       </pattern>`;
     this.svg.appendChild(defs);
-    this._bg = document.createElementNS(NS, 'rect');
-    this._bg.setAttribute('class', 'gridbg');
-    this._bg.setAttribute('fill', 'url(#qf-dots)');
-    this._bg.setAttribute('x', '-50000'); this._bg.setAttribute('y', '-50000');
-    this._bg.setAttribute('width', '100000'); this._bg.setAttribute('height', '100000');
-    this.svg.appendChild(this._bg);
+    const bgRect = (cls, fill) => {
+      const r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', '-50000'); r.setAttribute('y', '-50000');
+      r.setAttribute('width', '100000'); r.setAttribute('height', '100000');
+      if (fill) r.setAttribute('fill', fill); else r.setAttribute('class', cls);
+      return r;
+    };
+    this._bgl = document.createElementNS(NS, 'g');
+    this._bgl.append(bgRect('gridbg'), bgRect(null, 'url(#qf-dots)'));
+    this.svg.appendChild(this._bgl);
     this._vp = document.createElementNS(NS, 'g');
     this.svg.appendChild(this._vp);
     this._edgeG = document.createElementNS(NS, 'g');
@@ -232,7 +243,7 @@ export class Graph {
     this._layoutPorts();
     const { tx, ty, s } = this.view;
     this._vp.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
-    this._bg.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
+    this._bgl.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
 
     // edges
     this._edgeG.innerHTML = '';
@@ -270,6 +281,18 @@ export class Graph {
       if (n.kind === 'start' || n.kind === 'end') {
         g.innerHTML = `<circle class="body" cx="${n.w / 2}" cy="${n.h / 2}" r="${TERM_R}" ${n.kind === 'end' ? 'stroke-width="3"' : 'fill="var(--accent)" stroke="var(--line)"'}/>` +
           (n.kind === 'end' ? `<circle cx="${n.w / 2}" cy="${n.h / 2}" r="${TERM_R - 5}" fill="var(--accent)"/>` : '');
+        // decor chips — triggers on start ●, notify on end ◎
+        const deco = this.decor?.[n.kind] || [];
+        const dir = n.kind === 'start' ? -1 : 1;   // left of start, right of end
+        deco.forEach((label, i) => {
+          const w = Math.min(120, label.length * 6.6 + 16);
+          const cx = n.w / 2, cy = n.h / 2 - (deco.length - 1) * 10 + i * 20;
+          const d = document.createElementNS(NS, 'g');
+          d.setAttribute('class', `deco ${n.kind}-deco`);
+          d.setAttribute('transform', `translate(${cx + dir * (TERM_R + 8 + (dir < 0 ? w : 0))},${cy - 8})`);
+          d.innerHTML = `<rect width="${w}" height="16" rx="8"/><text x="8" y="11.5">${esc(label)}</text>`;
+          g.appendChild(d);
+        });
       } else if (n.kind === 'fork' || n.kind === 'join') {
         g.innerHTML = `
           <rect class="body" width="${n.w}" height="${n.h}" rx="4"/>
@@ -292,6 +315,8 @@ export class Graph {
           const L = wrapSub((n.props?.model || 'no model').replace('ollama/', ''));
           subHtml = L.length === 1 ? `<text class="sub" x="10" y="62">${esc(L[0])}</text>`
             : `<text class="sub" x="10" y="58">${esc(L[0])}<tspan x="10" dy="11">${esc(L[1])}</tspan></text>`;
+        } else if (n.kind === 'notify') {
+          subHtml = `<text class="sub" x="10" y="62">${esc((n.props?.message || n.props?.channel || 'notify').slice(0, 34))}</text>`;
         } else {
           subHtml = `<text class="sub" x="10" y="62">${esc((n.props?.run || 'script').split('\n')[0].slice(0, 30))}</text>`;
         }
@@ -312,12 +337,18 @@ export class Graph {
           <rect x="${-r - 1.5}" y="-1.2" width="${(r + 1.5) * 2}" height="2.4" rx="1.2" transform="rotate(135)"/>
           <circle class="gb" r="${r}"/><circle class="gh" r="${r * 0.36}"/>
         </g></g>`;
+        const bell = `<g transform="translate(148,4)"><g class="bell">
+          <path d="M8 1.2a5 5 0 0 1 5 5v2.9l1.7 2.6H1.3L3 9.1V6.2a5 5 0 0 1 5-5z"/>
+          <circle cx="8" cy="14.2" r="1.5"/>
+        </g></g>`;
         const icon = n.kind === 'agent' ? bot
+          : n.kind === 'notify' ? bell
           : gear('translate(149,13.4)', 'g1', 4.6) + gear('translate(159.7,14.9)', 'g2', 3.1);
+        const hdr = n.kind === 'agent' ? '⟩ quant' : n.kind === 'notify' ? '◔ notify' : '≡ script';
         g.innerHTML = `
           <rect class="body" width="${n.w}" height="${n.h}" rx="10"/>
           <rect width="${n.w}" height="26" rx="10" fill="#ffffff08"/>
-          <text class="hdr" x="10" y="17">${n.kind === 'agent' ? '⟩ quant' : '≡ script'}</text>${icon}
+          <text class="hdr" x="10" y="17">${hdr}</text>${icon}
           <text class="title" x="10" y="44">${esc(title)}</text>${subHtml}`;
       }
       // sockets — in/out sit on the node's flow-facing sides (_layoutPorts)
@@ -350,11 +381,15 @@ export class Graph {
     const mm = document.getElementById('minimap');
     if (!mm) return;
     if (!this.nodes.size) { mm.innerHTML = ''; return; }
-    const xs = [...this.nodes.values()].map(n => n.x), ys = [...this.nodes.values()].map(n => n.y);
-    const x0 = Math.min(...xs) - 40, y0 = Math.min(...ys) - 40;
-    const x1 = Math.max(...xs) + 220, y1 = Math.max(...ys) + 100;
-    const W = 150, H = Math.max(60, W * (y1 - y0) / (x1 - x0));
-    const sc = W / (x1 - x0);
+    const ns = [...this.nodes.values()];
+    let x0 = Math.min(...ns.map(n => n.x)) - 40, y0 = Math.min(...ns.map(n => n.y)) - 40;
+    let x1 = Math.max(...ns.map(n => n.x + n.w)) + 40, y1 = Math.max(...ns.map(n => n.y + n.h)) + 40;
+    // uniform scale: fit 150 wide, 60–240 tall — pad the world window's
+    // short axis rather than leaving dead space inside the minimap
+    const W = 150;
+    let sc = W / (x1 - x0), H = (y1 - y0) * sc;
+    if (H < 60) { y0 -= (60 / sc - (y1 - y0)) / 2; H = 60; }
+    else if (H > 240) { H = 240; sc = H / (y1 - y0); x0 -= (W / sc - (x1 - x0)) / 2; }
     mm.setAttribute('width', W); mm.setAttribute('height', H);
     this._mm = { x0, y0, sc };
     const cr = this.svg.getBoundingClientRect();
@@ -382,6 +417,7 @@ export class Graph {
         const wy = this._mm.y0 + (ev.clientY - r.top) / this._mm.sc;
         this.view.tx = cr.width / 2 - wx * this.view.s;
         this.view.ty = cr.height / 2 - wy * this.view.s;
+        this.onUserView();
         this.render();
       };
       mm.addEventListener('pointerdown', ev => {
@@ -454,12 +490,14 @@ export class Graph {
       this.view.s = ns;
       this.view.tx = mid.x - r.left - wx * ns;
       this.view.ty = mid.y - r.top - wy * ns;
+      this.onUserView();
       this.render();
       return;
     }
     if (this._mode === 'pan') {
       this.view.tx = this._pan.tx + ev.clientX - this._pan.x;
       this.view.ty = this._pan.ty + ev.clientY - this._pan.y;
+      this.onUserView();
       this.render();
     } else if (this._mode === 'drag' && this._drag) {
       const p = this._evPos(ev);
@@ -496,6 +534,7 @@ export class Graph {
     this.view.s = ns;
     this.view.tx = ev.clientX - r.left - wx * ns;
     this.view.ty = ev.clientY - r.top - wy * ns;
+    this.onUserView();
     this.render();
   }
 }

@@ -9,7 +9,12 @@ QuantFlow runs flows = UML-style activity diagrams. Nodes are `script`
 (bash) or `agent` (headless `opencode run --agent X --auto --model M`),
 linked by edges, fan-out/in through `fork`/`join` bars. One store:
 `~/.local/share/quantflow/flows/*.yaml`. Daemon `qflow serve` :8400 owns
-execution (VRAM gate, scheduler, kill-switch).
+ALL launching (trigger engine, run queue, notifier, kill-switch) — runs
+are QUEUED single-lane (never overlap; GPU-serial).
+
+Auth: the daemon requires `Authorization: Bearer $(cat
+~/.config/quantflow/token)` on every endpoint (`qflow token` prints it;
+`QFLOW_TOKEN` env works too). Only `/api/hooks` is exempt.
 
 ## The workflow — always
 
@@ -19,11 +24,13 @@ execution (VRAM gate, scheduler, kill-switch).
    → `{ok, errors, warnings}`.
 3. **Install**: `qflow install <file>` or `PUT :8400/api/flows/<id>` with
    `{"yaml": "…"}` or `{"flow": {<spec object>}}`. Both validate again.
-4. **Run through the daemon**: `POST :8400/api/flows/<id>/run` → `run_id`,
-   then poll `GET /api/runs/<id>` (per-node status/durations) and
-   `GET /api/runs/<id>/logs/<node>`.
+4. **Run through the daemon**: `POST :8400/api/flows/<id>/run` → `run_id`
+   (status starts `pending` — the queue is FIFO; `GET /api/runs` shows
+   position; `POST /api/runs/<id>/cancel` drops it while pending,
+   `/stop` kills it while running). Then poll `GET /api/runs/<id>`
+   and `GET /api/runs/<id>/logs/<node>`.
    **Do not** use `qflow run` for real work — it executes in-process,
-   skipping the VRAM gate, scheduler serialization and kill-switch.
+   skipping the queue, VRAM gate and kill-switch.
 
 ## Minimal flow
 
@@ -51,11 +58,43 @@ nodes:
 edges: [[gather, summarize]]
 ```
 
+## Triggers & notifications (flow-level)
+
+```yaml
+triggers:                        # OR semantics — any fires a queued run
+  - kind: cron; expr: "0 7 * * *"     # shorthand: `- cron: "0 7 * * *"`
+  - kind: file; glob: ~/out/*.jsonl; debounce_s: 30   # mtime watch
+  - kind: flow; flow: upstream-id; status: completed  # run_done chaining
+    pass_artifacts: true               # → QFLOW_TRIGGER_RUN_DIR
+  - kind: webhook; name: deploy        # POST /api/hooks/<id>/deploy?key=…
+  # every trigger: enabled: bool, cooldown_s: n
+notify:                          # daemon-sent when the run ends
+  on: [completed, failed]              # + aborted
+  channels:
+    - desktop                          # notify-send
+    - webhook: https://ntfy.sh/topic   # or {type: webhook, url: …}
+    - command: "bash notify.sh"        # gets QFLOW_* env
+    - type: smtp                       # daemon resolves creds
+      to: me@x; host: smtp.x; user: q@x
+      password_secret: SMTP_PASS       # a secrets.toml name
+  # message: "{flow_name} → {status} ({error})"   # optional template
+```
+
+- `schedule: "<cron>"` still works — it folds into a cron trigger.
+- Trigger payload lands in `status.json`/`trigger.json` and env:
+  `QFLOW_TRIGGER_KIND|NAME|FLOW|RUN|RUN_DIR|JSON` — a downstream flow
+  reads the upstream workspace via `QFLOW_TRIGGER_RUN_DIR`.
+- `kind: notify` is an in-graph node for mid-flow pings
+  (`channel: desktop|webhook|command`, `message:` templated).
+- Trigger keys in spec are daemon-side only — `qflow export` notes them
+  but bash export never fires them.
+
 ## Node spec
 
 Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
 `model`, `prompt` (agent), `timeout_min`, `on_fail` (stop|continue),
 `produces`, `note`, `sandbox`, `x`,`y` (canvas only — ignored by engine).
+`notify` nodes take `channel`, `message`, `url` (webhook), `run` (command).
 
 - `start`/`end` are virtual terminals — provide them implicitly; real
   `edges:` may reference `start`/`end` and they render as ● circles.
@@ -88,9 +127,17 @@ Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
     read: [/opt/data]    # extra ro paths
     env: [FTP_PASS]      # names only — values come from
                          # ~/.config/quantflow/secrets.toml, NEVER literals
+                         # (NO daemon-env fallback — missing = warning)
+    show: [~/.aws]       # un-mask a credential path hidden by default
     tools: [ffmpeg]      # required binaries (validated)
     open: true           # escape hatch — disable sandbox entirely
   ```
+- **Credential hide-list**: `~/.ssh`, `~/.gnupg`, `~/.aws`,
+  `~/.config/quantflow`, keyrings are tmpfs/`/dev/null`-masked inside the
+  sandbox — even `net: full` nodes can't read them. `show:` re-exposes.
+- **`env:` + `net: full` on the same node = validator warning** — a
+  secret plus a network is an exfiltration vector; expect the warning
+  and either justify or split the node.
 - **Workspace env**: `$QFLOW_RUN_DIR` (shared per run),
   `$QFLOW_ARTIFACTS`, `$QFLOW_NODE_ID`. Data between nodes goes through
   files on disk — there is no variable passing.
@@ -124,12 +171,14 @@ Working example: `defcon-proofread`/`defcon-proofcheck` in defcon-fomo
 ## Verify a flow actually works
 
 ```bash
+H="Authorization: Bearer $(cat ~/.config/quantflow/token)"
 qflow validate <id|file>
-curl :8400/api/flows/<id>            # what the daemon will run
-curl -X POST :8400/api/flows/<id>/run
-curl :8400/api/runs/<rid>            # poll; status: running/done/failed/aborted
-curl :8400/api/runs/<rid>/logs/<node>
-curl -X POST :8400/api/runs/<rid>/stop   # kill-switch
+curl -H "$H" :8400/api/flows/<id>            # what the daemon will run
+curl -H "$H" -X POST :8400/api/flows/<id>/run
+curl -H "$H" :8400/api/runs/<rid>   # pending→running→completed/failed/aborted/cancelled
+curl -H "$H" :8400/api/runs/<rid>/logs/<node>
+curl -H "$H" -X POST :8400/api/runs/<rid>/stop    # running → aborted
+curl -H "$H" -X POST :8400/api/runs/<rid>/cancel  # pending → cancelled
 ```
 
 `qflow export <id> -o run.sh` produces standalone bash — useful to review

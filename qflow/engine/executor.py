@@ -30,7 +30,7 @@ from typing import Any, Callable
 
 from ..db import DB
 from ..spec import Flow, Node
-from . import sandbox, vram
+from . import notify, sandbox, vram
 
 Emit = Callable[[dict], None]
 
@@ -107,19 +107,24 @@ def _node_cmd(node: Node) -> list[str]:
     return []  # fork/join markers — not executed
 
 
-def _node_env(node: Node, run_dir: Path, run_id: str, sec: dict[str, str]) -> dict[str, str]:
+def _node_env(node: Node, ctx: "_Ctx", sec: dict[str, str]) -> dict[str, str]:
     env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
     env.update({
-        "QFLOW_RUN_ID": run_id,
-        "QFLOW_RUN_DIR": str(run_dir),
-        "QFLOW_ARTIFACTS": str(run_dir / "artifacts" / node.id),
+        "QFLOW_RUN_ID": ctx.run_id,
+        "QFLOW_RUN_DIR": str(ctx.run_dir),
+        "QFLOW_ARTIFACTS": str(ctx.run_dir / "artifacts" / node.id),
         "QFLOW_NODE_ID": node.id,
     })
+    for k, v in ctx.trigger_env.items():
+        env[k] = v
+    # secrets.toml only — no os.environ fallback: a flow must not be able to
+    # name arbitrary vars in the daemon's environment and receive them.
     for name in node.sandbox.get("env", []) or []:
         if name in sec:
             env[name] = sec[name]
-        elif name in os.environ:
-            env[name] = os.environ[name]
+        else:
+            ctx.emit({"type": "warn", "node": node.id,
+                      "msg": f"env '{name}' declared but not found in secrets.toml"})
     return env
 
 
@@ -129,8 +134,10 @@ def _collect_produces(node: Node, run_dir: Path, emit: Emit) -> None:
         src = Path(os.path.expandvars(rel)
                    .replace("$QFLOW_RUN_DIR", str(run_dir))
                    .replace("$QFLOW_ARTIFACTS", str(run_dir / "artifacts" / node.id))).expanduser()
-        if not src.is_absolute() and node.workdir:
-            src = Path(node.workdir) / rel
+        if not src.is_absolute():
+            # relative produces: resolve against the node's workdir, else the
+            # run dir — the two places a node can actually write
+            src = (Path(node.workdir) if node.workdir else run_dir) / rel
         if not src.exists():
             emit({"type": "warn", "node": node.id,
                   "msg": f"produces '{rel}' not found — nothing collected"})
@@ -172,6 +179,8 @@ class _Ctx:
         self._lock = threading.Lock()
         self.run_failed = False
         self.stop_reason = ""
+        self.trigger: dict[str, Any] = {}
+        self.trigger_env: dict[str, str] = {}
 
     def emit(self, ev: dict) -> None:
         with self._lock:
@@ -186,9 +195,38 @@ class _Ctx:
             _status_json(self.run_dir, self.state)
 
 
+def _exec_notify(node: Node, ctx: _Ctx) -> tuple[str, int]:
+    """`kind: notify` — daemon-side dispatch, no subprocess, no sandbox."""
+    nid, run_id = node.id, ctx.run_id
+    ctx.mark(nid, status="running")
+    ctx.db.node_status(run_id, nid, "running")
+    ctx.emit({"type": "node_start", "node": nid, "kind": node.kind})
+    t0 = time.time()
+    ch: dict[str, Any] = {"type": node.channel}
+    if node.channel == "webhook":
+        ch["url"] = node.url
+    elif node.channel == "command":
+        ch["run"] = node.run
+    nctx = {"flow": ctx.flow.id, "flow_name": ctx.flow.name, "run_id": run_id,
+            "node": nid, "status": "reached",
+            "message": node.message or "{flow_name} reached {node}",
+            "trigger": ctx.trigger.get("kind", "manual")}
+    ok = notify.dispatch([ch], nctx, ctx.conf_dir, ctx.emit, where=nid)
+    status = "done" if ok else "failed"
+    ctx.mark(nid, status=status, duration_s=round(time.time() - t0, 1))
+    ctx.db.node_status(run_id, nid, status, detail={"channel": node.channel})
+    ctx.emit({"type": "node_end", "node": nid, "status": status})
+    return status, 0 if ok else 1
+
+
 def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     """Execute one node to completion. Returns (status, exit_code)."""
+    if node.kind == "notify":
+        return _exec_notify(node, ctx)
     nid, run_id = node.id, ctx.run_id
+    # the env var must point at a real dir — scripts write $QFLOW_ARTIFACTS/x
+    # directly; produces collection only handles what lands there
+    (ctx.run_dir / "artifacts" / nid).mkdir(parents=True, exist_ok=True)
     log_path = ctx.run_dir / "logs" / f"{nid}.log"
     ctx.mark(nid, status="running", log=str(log_path))
     ctx.db.node_status(run_id, nid, "running", log_path=str(log_path))
@@ -196,7 +234,7 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
 
     cmd = _node_cmd(node)
     cwd = node.workdir or str(ctx.run_dir)
-    env = _node_env(node, ctx.run_dir, run_id, ctx.secrets)
+    env = _node_env(node, ctx, ctx.secrets)
     argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
 
     t0, code, timed_out = time.time(), -1, False
@@ -372,10 +410,11 @@ def _run_fork(fork: Node, ctx: _Ctx) -> str:
     return status
 
 
-def _spec_snapshot(flow: Flow) -> dict:
+def spec_snapshot(flow: Flow) -> dict:
     return {
         "id": flow.id, "name": flow.name, "vram_gb": flow.vram_gb,
         "schedule": flow.schedule, "on_fail": flow.on_fail,
+        "triggers": flow.triggers, "notify": flow.notify,
         "edges": [list(e) for e in flow.edges],
         "nodes": [
             {k: v for k, v in vars(n).items() if v not in ("", [], {}, None)}
@@ -388,8 +427,16 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
              emit: Emit = lambda e: None, handle: RunHandle | None = None,
              ollama_url: str = "http://127.0.0.1:11434",
              overhead: float = vram.DEFAULT_OVERHEAD,
-             run_id: str | None = None) -> dict[str, Any]:
-    """Execute a flow to completion. Returns a run summary dict."""
+             run_id: str | None = None,
+             trigger: dict | None = None, payload: dict | None = None,
+             enqueued: bool = False) -> dict[str, Any]:
+    """Execute a flow to completion. Returns a run summary dict.
+
+    `enqueued=True` means the queue already created a pending row — the run
+    flips it to running instead of inserting a fresh one.
+    `trigger`/`payload` describe what launched the run — recorded in
+    status.json, exposed to nodes as QFLOW_TRIGGER_* env + trigger.json.
+    """
     run_id = run_id or secrets.token_hex(6)
     handle = handle or RunHandle(run_id)
     handle.run_id = run_id
@@ -397,10 +444,32 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
 
-    db.add_run(run_id, flow.id, flow.name, _spec_snapshot(flow))
+    trigger = trigger or {"kind": "manual"}
+    if enqueued:
+        db.start_run(run_id)
+    else:
+        db.add_run(run_id, flow.id, flow.name, spec_snapshot(flow))
     sizes = vram.model_sizes(ollama_url) if any(
         n.kind == "agent" for n in flow.nodes.values()) else {}
     ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes, overhead)
+    ctx.trigger = {"kind": trigger.get("kind", "manual"), **(payload or {})}
+    if trigger.get("kind") != "manual":
+        ctx.state["trigger"] = ctx.trigger
+    ctx.trigger_env = {
+        "QFLOW_TRIGGER_KIND": str(trigger.get("kind", "manual")),
+    }
+    for src_key, env_name in (("name", "QFLOW_TRIGGER_NAME"),
+                              ("flow", "QFLOW_TRIGGER_FLOW"),
+                              ("run_dir", "QFLOW_TRIGGER_RUN_DIR"),
+                              ("upstream_run", "QFLOW_TRIGGER_RUN"),
+                              ("hook", "QFLOW_TRIGGER_NAME")):
+        val = (payload or {}).get(src_key) or trigger.get(src_key)
+        if val and env_name not in ctx.trigger_env:
+            ctx.trigger_env[env_name] = str(val)
+    if payload:
+        (run_dir / "trigger.json").write_text(
+            json.dumps({"trigger": trigger, "payload": payload}, indent=2))
+        ctx.trigger_env["QFLOW_TRIGGER_JSON"] = str(run_dir / "trigger.json")
     _status_json(run_dir, ctx.state)
     emit({"type": "run_start", "run_id": run_id, "flow": flow.id})
 
@@ -411,9 +480,12 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
         ctx.state["finished"] = time.time()
         _status_json(run_dir, ctx.state)
         db.finish_run(run_id, status, error)
-        emit({"type": "run_done", "run_id": run_id, "status": status, "error": error})
+        emit({"type": "run_done", "run_id": run_id, "flow": flow.id,
+              "status": status, "error": error})
         return {"run_id": run_id, "status": status, "run_dir": str(run_dir),
-                "error": error}
+                "error": error,
+                "started": ctx.state.get("started"),
+                "finished": ctx.state.get("finished")}
 
     try:
         levels = flow.levels()

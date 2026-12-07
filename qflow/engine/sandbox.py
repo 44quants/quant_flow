@@ -10,8 +10,15 @@ Everything else is a per-node `sandbox:` exception in the spec:
     write: [paths]          extra rw mounts (workdir + run dir already rw)
     tools: [binaries]       PATH allowlist — dir of symlinks bound ro;
                             SOFT rail (absolute paths still resolve)
-    env: [names]            env vars resolved from secrets.toml/os.environ
+    env: [names]            env vars resolved from secrets.toml only
+    show: [paths]           un-mask paths from the default hide-list
     open: true              escape hatch — run unsandboxed
+
+Credential hide-list: sensitive paths are masked inside every sandbox —
+dirs get a tmpfs overlay (empty), files get /dev/null — so even a
+`net: full` node can't read ~/.ssh or the secrets store. Explicit
+workdir/write/read binds (which come later in argv) win over masks;
+`show:` skips a mask entirely.
 """
 from __future__ import annotations
 
@@ -23,6 +30,19 @@ from typing import Any
 from ..spec import Node
 
 SANDBOX_PREFIX = "/qflow-tools"
+
+# masked inside every sandbox — a flow with net:full + ro / could otherwise
+# exfiltrate credentials. tmpfs mask for dirs, /dev/null mask for files.
+HIDE_DIRS = (
+    "~/.ssh", "~/.gnupg", "~/.aws", "~/.azure", "~/.kube", "~/.docker",
+    "~/.password-store", "~/.local/share/keyrings",
+    "~/.config/quantflow", "~/.config/devin", "~/.config/gh",
+    "~/.config/opencode", "~/.config/hub",
+    # opencode state may hold provider config — agents re-expose their own
+    # dirs via rw binds (mounts below come later, so they win)
+    "~/.cache/opencode", "~/.local/share/opencode", "~/.local/state/opencode",
+)
+HIDE_FILES = ("~/.netrc", "~/.git-credentials")
 
 
 def available() -> bool:
@@ -72,6 +92,18 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str]) -> tupl
     ]
     if resolved_net == "none":
         args.append("--unshare-net")
+
+    # credential masks — applied before rw binds so explicit workdir/write
+    # paths still win (later mounts override earlier ones)
+    shown = {str(Path(p).expanduser()) for p in sb.get("show", []) or []}
+    for d in HIDE_DIRS:
+        p = Path(d).expanduser()
+        if p.exists() and str(p) not in shown:
+            args += ["--tmpfs", str(p)]
+    for f in HIDE_FILES:
+        p = Path(f).expanduser()
+        if p.exists() and str(p) not in shown:
+            args += ["--ro-bind", "/dev/null", str(p)]
 
     rw_paths: list[str] = [str(run_dir)]
     if node.workdir:

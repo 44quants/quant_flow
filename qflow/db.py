@@ -25,7 +25,10 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL DEFAULT 'running',
     spec_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
+    started_at TEXT,
     finished_at TEXT,
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    trigger_payload TEXT,
     error TEXT
 );
 
@@ -52,6 +55,13 @@ class DB:
         self._c.execute("PRAGMA journal_mode=WAL")
         self._c.execute("PRAGMA foreign_keys=ON")
         self._c.executescript(_SCHEMA)
+        # forward-migrate older run tables (created_at was the only timestamp)
+        have = {r[1] for r in self._q("PRAGMA table_info(runs)")}
+        for col, decl in (("started_at", "TEXT"),
+                          ("trigger", "TEXT NOT NULL DEFAULT 'manual'"),
+                          ("trigger_payload", "TEXT")):
+            if col not in have:
+                self._x(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
 
     def _x(self, q: str, a: tuple = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -69,12 +79,22 @@ class DB:
 
     # ------------------------------------------------------------ runs
 
-    def add_run(self, run_id: str, flow_id: str, flow_name: str, spec: dict) -> None:
+    def add_run(self, run_id: str, flow_id: str, flow_name: str, spec: dict,
+                status: str = "running", trigger: str = "manual",
+                trigger_payload: str | None = None) -> None:
         self._x(
-            "INSERT INTO runs (id, flow_id, flow_name, status, spec_json, created_at)"
-            " VALUES (?, ?, ?, 'running', ?, ?)",
-            (run_id, flow_id, flow_name, json.dumps(spec, ensure_ascii=False), _now()),
+            "INSERT INTO runs (id, flow_id, flow_name, status, spec_json,"
+            " created_at, started_at, trigger, trigger_payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, flow_id, flow_name, status,
+             json.dumps(spec, ensure_ascii=False), _now(),
+             _now() if status == "running" else None, trigger, trigger_payload),
         )
+
+    def start_run(self, run_id: str) -> None:
+        """queued → running."""
+        self._x("UPDATE runs SET status = 'running', started_at = ? WHERE id = ?",
+                (_now(), run_id))
 
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
         self._x(
@@ -82,17 +102,60 @@ class DB:
             (status, _now(), error, run_id),
         )
 
+    def list_pending(self) -> list[dict]:
+        """Queued runs, in FIFO order — for queue position + restart recovery."""
+        return [dict(r) for r in self._q(
+            "SELECT * FROM runs WHERE status = 'pending'"
+            " ORDER BY created_at ASC, id ASC")]
+
+    def sweep_stale(self) -> int:
+        """Rows left 'running' by a dead daemon — nothing is executing them.
+        Called at startup; pending rows are NOT touched (they restore)."""
+        cur = self._x(
+            "UPDATE runs SET status = 'aborted', finished_at = ?,"
+            " error = 'daemon restarted while run was in-flight'"
+            " WHERE status = 'running'", (_now(),))
+        return cur.rowcount
+
     def get_run(self, run_id: str) -> dict | None:
         row = self._one("SELECT * FROM runs WHERE id = ?", (run_id,))
         return dict(row) if row else None
 
-    def list_runs(self, limit: int = 50) -> list[dict]:
-        return [
-            dict(r)
-            for r in self._q(
-                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
+    # ORDER BY whitelist for sortable runs views — {d} is ASC/DESC (validated
+    # server-side); secondary key keeps order stable while new rows insert
+    _RUN_ORDERS = {
+        "created":  "created_at {d}, id {d}",
+        "name":     "flow_id COLLATE NOCASE {d}, created_at DESC, id DESC",
+        "status":   "CASE status WHEN 'running' THEN 0 WHEN 'pending' THEN 1"
+                    " WHEN 'failed' THEN 2 WHEN 'aborted' THEN 3"
+                    " WHEN 'cancelled' THEN 4 ELSE 5 END {d}, created_at DESC, id DESC",
+        "trigger":  "trigger COLLATE NOCASE {d}, created_at DESC, id DESC",
+        # unfinished rows measure as still-elapsing (finished → now)
+        "duration": "(julianday(COALESCE(finished_at,"
+                    " strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
+                    " - julianday(COALESCE(started_at, created_at))) {d},"
+                    " created_at DESC, id DESC",
+        "started":  "COALESCE(started_at, created_at) {d}, created_at DESC, id DESC",
+        "finished": "finished_at IS NULL {d}, finished_at {d}, created_at DESC, id DESC",
+    }
+
+    def list_runs(self, limit: int = 50, before: tuple[str, str] | None = None,
+                  sort: str = "created", direction: str = "desc") -> list[dict]:
+        # keyset pagination — `before` is the (created_at, id) cursor of the
+        # last row seen; stable while new runs insert at the top. Only valid
+        # for the default ordering; other sorts fetch a single page.
+        if before and sort == "created":
+            rows = self._q(
+                "SELECT * FROM runs"
+                " WHERE created_at < ? OR (created_at = ? AND id < ?)"
+                " ORDER BY created_at DESC, id DESC LIMIT ?",
+                (before[0], before[0], before[1], limit),
             )
-        ]
+        else:
+            d = "ASC" if direction == "asc" else "DESC"
+            order = self._RUN_ORDERS.get(sort, self._RUN_ORDERS["created"]).format(d=d)
+            rows = self._q(f"SELECT * FROM runs ORDER BY {order} LIMIT ?", (limit,))
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ node results
 

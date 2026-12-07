@@ -1,0 +1,27 @@
+# QuantFlow daemon — systemd user service.
+# The daemon owns all launching: trigger engine, run queue, notifier, UI.
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/qflow.service ~/.config/systemd/user/qflow.service
+#   # edit ExecStart to point at YOUR clone path + uv binary (`which uv`)
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now qflow
+#   loginctl enable-linger "$USER"    # REQUIRED — otherwise it dies on logout
+# Check:
+#   systemctl --user status qflow
+#   journalctl --user -u qflow -f
+[Unit]
+Description=QuantFlow daemon (triggers + run queue + UI)
+After=default.target
+
+[Service]
+Type=simple
+# %h = your home dir — adjust the project path if you cloned elsewhere
+ExecStart=%h/.local/bin/uv run --project %h/projects/quant_flow qflow serve
+Restart=on-failure
+RestartSec=5
+# the token lives in ~/.config/quantflow/token — first serve generates it;
+# `qflow token` prints it + a ready http://127.0.0.1:8400/?token=… login URL
+
+[Install]
+WantedBy=default.target

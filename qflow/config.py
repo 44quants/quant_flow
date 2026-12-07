@@ -1,6 +1,7 @@
 """Config — ~/.config/quantflow/config.toml + shared dirs."""
 from __future__ import annotations
 
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,3 +36,23 @@ def load() -> Config:
         cfg.port = int(raw.get("port", cfg.port))
         cfg.vram_overhead = float(raw.get("vram_overhead", cfg.vram_overhead))
     return cfg
+
+
+def ensure_token(conf_dir: Path = CONF_DIR) -> str:
+    """Daemon auth token — generated once, lives in conf dir (mode 600).
+
+    Read it with `qflow token`; API clients send it as
+    `Authorization: Bearer <token>` or the qf_token cookie.
+    """
+    f = conf_dir / "token"
+    try:
+        t = f.read_text().strip()
+        if t:
+            return t
+    except FileNotFoundError:
+        pass
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    t = secrets.token_hex(24)
+    f.write_text(t + "\n")
+    f.chmod(0o600)
+    return t

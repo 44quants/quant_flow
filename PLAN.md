@@ -59,8 +59,30 @@ SSE live progress like QuantSieve; watch a scheduled run execute on the iPad.
 id: defcon-fomo            # unique; used by CLI/scheduler
 name: DEFCON + FomoBot cycle
 vram_gb: 48                # budget; default = auto-detect via nvidia-smi
-schedule: "0 7,19 * * *"   # optional cron (daemon scheduler)
+schedule: "0 7,19 * * *"   # legacy alias → folds into a cron trigger
 on_fail: continue          # run-level default; nodes may override
+
+triggers:                  # what launches a run — OR semantics, daemon-only
+  - kind: cron
+    expr: "0 7,19 * * *"
+  - kind: file
+    glob: ~/fomo/agent/out/*.jsonl   # mtime watch, polled
+    debounce_s: 30
+  - kind: flow
+    flow: sweep-source                   # fires when that flow's run ends
+    status: completed                    # completed|failed|aborted|*
+    pass_artifacts: true                 # injects QFLOW_TRIGGER_RUN_DIR
+  - kind: webhook
+    name: deploy                         # POST /api/hooks/<id>/deploy?key=…
+  # common fields on every trigger: enabled: bool, cooldown_s: n
+
+notify:                    # run-lifecycle notifications — daemon dispatches
+  on: [completed, failed]                # + aborted
+  channels:
+    - desktop                            # notify-send
+    - webhook: https://ntfy.sh/qflow
+    - command: "bash notify.sh"          # gets QFLOW_* env
+    - smtp: {to: me@x, host: smtp.x, user: q@x, password_secret: SMTP_PASS}
 
 nodes:
   - id: defcon
@@ -193,12 +215,58 @@ sandbox:
 - Daemon keeps a VRAM ledger: running nodes reserve footprints so two flows
   (or a schedule colliding with a manual run) can't oversubscribe.
 
-## Scheduler
+## Triggers, queue & notifications
 
-- Cron spec per flow, evaluated in `qflow serve` — one daemon owns runs, the
-  VRAM ledger, and scheduling, so the UI always shows the truth. Runs list
-  shows `next_fire`; missed fires (daemon down) are reported, not silently
-  backfilled. Overlap policy per flow: `skip` (default) | `queue` | `allow`.
+**One daemon owns launches.** `qflow serve` runs the trigger engine, the run
+queue, the notifier, and the webhook endpoint — if it's down, nothing fires
+(missed cron fires are missed, not backfilled; webhooks get conn-refused).
+Deployment = a systemd user service + `loginctl enable-linger` (see README).
+
+**Trigger engine** (`engine/triggers.py`, 15 s tick): cron via `croniter`;
+file-watch via polled mtime signatures with `debounce_s` (no inotify dep);
+flow-events via the daemon `Bus` `run_done` stream — chaining QuantSieve→
+QuantFlow-style pipelines and failure→cleanup flows is free; webhooks via
+`POST /api/hooks/<flow>/<name>?key=<hook_key>` (per-hook generated key in
+`hooks.json` — an unprotected hook is a launch vector). Fires dedup against
+the queue, `cooldown_s` per trigger, payload lands in `status.json`,
+`trigger.json`, and `QFLOW_TRIGGER_*` env (`KIND`, `NAME`, `FLOW`, `RUN`,
+`RUN_DIR` — `pass_artifacts` hands the downstream flow the upstream
+workspace).
+
+**Run queue** — single-lane FIFO (`RunQueue` in server.py): every launch
+path (UI, API, cron, file, flow, webhook) calls `enqueue()` → run row starts
+as `pending` and one dispatcher thread executes it. GPU-serial, same
+discipline as nodes inside a flow. Pending rows persist in SQLite and
+re-enqueue on daemon restart; non-manual triggers merge instead of stacking
+a duplicate; ~64 pending cap; `POST /api/runs/<id>/cancel` drops a queued
+run (`stop` stays for running). `qflow run` stays the in-process bypass.
+
+**Notifications** (`engine/notify.py`): flow-level `notify:` is dispatched
+by the daemon on `run_done` — covers UI/API/trigger/manual launches alike.
+Channels: `desktop` (notify-send), `webhook` (ntfy/Gotify/Discord/Slack —
+stdlib urllib), `command` (arbitrary script + QFLOW_* env), `smtp` (stdlib
+smtplib; `password_secret` resolved from secrets.toml by the daemon — never
+enters node env). `kind: notify` is a real in-graph node for mid-flow pings
+(desktop/webhook/command — smtp stays flow-level).
+
+## Daemon auth & secret hygiene
+
+- Single token at `~/.config/quantflow/token` (chmod 600, generated on
+  first serve; `qflow token` prints it + a login URL). All API endpoints
+  require `Authorization: Bearer` (CLI auto-reads the file; `QFLOW_TOKEN`
+  env override) or the HttpOnly SameSite=Strict cookie set by
+  `POST /api/login`. `/api/hooks` is exempt (per-hook keys instead).
+  Host/Origin must be localhost — kills DNS-rebinding and browser
+  drive-by POSTs against 127.0.0.1. Never binds anything but 127.0.0.1.
+- The real boundary is *who can author/save flows* — the sandbox cannot
+  make `net: full` safe, so writing a flow is a privileged act (token).
+- `sandbox.env` resolves **from secrets.toml only** — no daemon-env
+  fallback (a flow can't name arbitrary vars in the daemon's env).
+- Sandbox hide-list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/quantflow`
+  (secrets.toml + token), keyrings get tmpfs/`/dev/null` masks inside bwrap
+  — even `net: full` nodes can't read them. `sandbox.show:` un-masks a path.
+- Validator warns on `env:` secrets + `net: full` on the same node
+  (exfiltration vector); UI shows ⚠ safety badges on such flows.
 
 ## Canvas / UI — Blender/Unreal nodes in UML grammar, with AI vibes
 
@@ -257,9 +325,14 @@ qflow models                   # ollama tags + footprint estimates
 ## API sketch
 
 ```
+POST /api/login {token}     GET /api/me         # auth: Bearer everywhere else
 GET/POST /api/flows         GET/PUT /api/flows/<id>   POST /api/flows/validate
 POST /api/flows/<id>/run    GET /api/runs   GET /api/runs/<id>  (+SSE /events)
-POST /api/runs/<id>/stop
+POST /api/runs/<id>/stop    POST /api/runs/<id>/cancel   # stop running / drop pending
+GET /api/triggers           POST /api/triggers/fire {flow, idx}
+POST /api/hooks/<flow>/<name>?key=…             # webhook trigger entry
+GET /api/cron/preview?expr=… GET /api/schedules # back-compat cron view
+GET/PUT /api/secrets        # names only / write-once values
 GET /api/models             POST /api/models/pull
 GET /api/vram               # detected total, free now, ledger reservations
 GET /api/agent              # machine-readable manifest (QuantSieve pattern)
@@ -304,6 +377,14 @@ quant_flow/
    Model pull endpoint (`POST /api/models/pull`) written, untested.
    `flows/defcon-fomo.yaml` exists — real run pending GPU clearance.
 7. **Polish** — touch refinements on iPad (unverified on device yet).
+8. ✅ **Events & notifications** — `triggers:` spec (cron/file/flow/webhook
+   + `schedule:` alias), single-lane FIFO run queue (pending→running→done,
+   persisted + restart restore, cancel), daemon token auth + login page +
+   Host/Origin guards, secrets-only env resolution + credential hide-list +
+   `show:` + env×net warnings + safety badges, `notify:` lifecycle channels
+   (desktop/webhook/smtp/command) + `kind: notify` node, Triggers screen +
+   terminal chips/editors, `/api/hooks` keyed webhooks, `qflow
+   token/cancel/triggers`, systemd deployment story.
 
 Deviations from original plan: threads+levels instead of asyncio;
 fork VRAM tinting on canvas not implemented (meter shows global VRAM);

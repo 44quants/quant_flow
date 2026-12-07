@@ -17,21 +17,39 @@ from typing import Any
 
 import yaml
 
-KINDS = {"script", "agent", "fork", "join"}
+KINDS = {"script", "agent", "fork", "join", "notify"}
 VIRTUAL = {"start", "end"}  # terminal node ids allowed in edges only
 ON_FAIL = {"stop", "continue"}
-SANDBOX_KEYS = {"net", "write", "read", "tools", "env", "open"}
+SANDBOX_KEYS = {"net", "write", "read", "tools", "env", "open", "show"}
 NODE_KEYS = {
     "id", "kind", "run", "workdir", "agent", "model", "prompt",
     "produces", "timeout_min", "on_fail", "sandbox", "branches", "parallel", "note",
+    "description",
+    "message", "channel", "url",   # notify node
     "x", "y",  # canvas positions — persisted in the spec, ignored by the engine
 }
 FLOW_KEYS = {"id", "name", "description", "vram_gb", "schedule", "on_fail",
-             "on_vram", "nodes", "edges", "start", "end", "layout"}
+             "on_vram", "nodes", "edges", "start", "end", "layout",
+             "triggers", "notify"}
+
+TRIGGER_KINDS = {"cron", "file", "flow", "webhook", "manual"}
+# marker key → kind, for the short form `- cron: "…"` / `- file: ~/x` / `- flow: fid`
+_TRIGGER_MARKERS = {"cron": "cron", "expr": "cron",
+                    "file": "file", "glob": "file", "paths": "file",
+                    "flow": "flow",
+                    "webhook": "webhook", "name": "webhook"}
+_FLOW_STATUSES = {"completed", "failed", "aborted", "*"}
+NODE_NOTIFY_CHANNELS = {"desktop", "webhook", "command"}  # smtp = flow-level only
+NOTIFY_ON = {"completed", "failed", "aborted"}
+NOTIFY_CHANNEL_TYPES = {"desktop", "webhook", "smtp", "command"}
 
 _ID_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CRON_RE = re.compile(r"^(\S+ +){4}\S+$")
+_URL_RE = re.compile(r"^https?://\S+$")
+
+MAX_TRIGGERS = 32
+MAX_NOTIFY_CHANNELS = 16
 
 # structural sanity caps — a spec is a diagram, not a dataset
 MAX_NODES = 500
@@ -68,6 +86,10 @@ class Node:
     branches: list[list[str]] = field(default_factory=list)
     parallel: bool = False  # fork-only: reserved — execution is always sequential for now
     note: str = ""
+    description: str = ""
+    message: str = ""          # notify node: message template
+    channel: str = ""          # notify node: desktop | webhook | command
+    url: str = ""              # notify node: webhook target
     x: float | None = None
     y: float | None = None
 
@@ -85,6 +107,8 @@ class Flow:
     on_fail: str = "stop"
     on_vram: str = "fail"  # fail | warn — what to do when a fork exceeds budget
     layout: dict[str, Any] = field(default_factory=dict)  # terminal positions: {start:{x,y}, end:{x,y}}
+    triggers: list[dict[str, Any]] = field(default_factory=list)  # normalized trigger dicts
+    notify: dict[str, Any] = field(default_factory=dict)          # {on: [...], channels: [...]}
 
     def predecessors(self) -> dict[str, list[str]]:
         preds: dict[str, list[str]] = {n: [] for n in self.nodes}
@@ -196,6 +220,179 @@ _UniqueKeyLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dup_keys)
 
 
+def _norm_trigger(rt: Any, where: str, errors: list[str],
+                  warnings: list[str]) -> dict[str, Any] | None:
+    """Normalize one `triggers:` entry. Shorthand forms:
+        - cron: "0 7 * * *"      - file: ~/x/*.jsonl      - flow: other-id
+        - webhook: deploy        - manual: true
+    Long form: `- kind: cron, expr: "…"` (+ any kind fields)."""
+    if not isinstance(rt, dict):
+        _err(errors, where, "trigger must be a mapping")
+        return None
+    kind = rt.get("kind")
+    if kind is None:
+        for k in rt:
+            if k in _TRIGGER_MARKERS:
+                kind = _TRIGGER_MARKERS[k]
+                break
+    if kind not in TRIGGER_KINDS:
+        _err(errors, where, f"trigger kind must be one of {sorted(TRIGGER_KINDS)}")
+        return None
+    t: dict[str, Any] = {"kind": kind}
+    if kind == "cron":
+        expr = str(rt.get("expr") or rt.get("cron") or "")
+        if not _CRON_RE.match(expr):
+            _err(errors, where, f"cron trigger needs a 5-field expression, got '{expr}'")
+        else:
+            try:
+                from croniter import croniter
+                if not croniter.is_valid(expr):
+                    _err(errors, where, f"cron expression '{expr}' is not valid")
+            except ImportError:
+                pass
+        t["expr"] = expr
+    elif kind == "file":
+        globs = rt.get("paths") or rt.get("globs") or rt.get("glob") or rt.get("file")
+        if isinstance(globs, str):
+            globs = [globs]
+        if not isinstance(globs, list) or not globs or not all(
+                isinstance(x, str) for x in globs):
+            _err(errors, where, "file trigger needs 'glob'/'paths' — e.g. glob: ~/out/*.jsonl")
+            globs = []
+        t["globs"] = globs
+        deb = rt.get("debounce_s", 5)
+        if not isinstance(deb, (int, float)) or deb < 0:
+            _err(errors, where, "debounce_s must be a non-negative number")
+            deb = 5
+        t["debounce_s"] = float(deb)
+    elif kind == "flow":
+        fid = str(rt.get("flow") or "")
+        if not _ID_RE.match(fid):
+            _err(errors, where, "flow trigger needs 'flow: <flow-id>'")
+        st = str(rt.get("status") or "completed")
+        if st not in _FLOW_STATUSES:
+            _err(errors, where, f"flow trigger status must be one of {sorted(_FLOW_STATUSES)}")
+            st = "completed"
+        t["flow"], t["status"] = fid, st
+        t["pass_artifacts"] = bool(rt.get("pass_artifacts", True))
+    elif kind == "webhook":
+        name = str(rt.get("name") or rt.get("webhook") or "")
+        if not _ID_RE.match(name):
+            _err(errors, where, "webhook trigger needs 'name' (slug) — POST /api/hooks/<flow>/<name>")
+        t["name"] = name
+    elif kind == "manual":
+        warnings.append(f"{where}: manual launching is always available — "
+                        "a 'manual' trigger entry has no effect")
+    en = rt.get("enabled", True)
+    if not isinstance(en, bool):
+        _err(errors, where, "trigger 'enabled' must be true or false")
+        en = True
+    cd = rt.get("cooldown_s", 0)
+    if not isinstance(cd, (int, float)) or cd < 0:
+        _err(errors, where, "cooldown_s must be a non-negative number")
+        cd = 0
+    t["enabled"], t["cooldown_s"] = en, float(cd)
+    return t
+
+
+def _norm_channel(rc: Any, where: str, errors: list[str],
+                  allowed: set[str] = NOTIFY_CHANNEL_TYPES) -> dict[str, Any] | None:
+    """Normalize one notify channel. Forms:
+        - desktop                        # bare string
+        - webhook: https://ntfy.sh/x     # one-key mapping
+        - {type: smtp, host: …, to: …}   # long form"""
+    if isinstance(rc, str):
+        ctype, opts = rc, {}
+    elif isinstance(rc, dict):
+        ctype = rc.get("type") or rc.get("channel") or rc.get("kind")
+        if ctype is None:
+            opts = rc
+            ctype = next((k for k in rc if k in NOTIFY_CHANNEL_TYPES), None)
+            if ctype:
+                inner = rc.get(ctype)
+                if isinstance(inner, dict):
+                    opts = inner
+                elif isinstance(inner, str):
+                    # `- webhook: https://…` / `- command: bash x` — the bare
+                    # value is the channel's main field
+                    opts = {"url" if ctype == "webhook" else "run": inner}
+                else:
+                    opts = {}
+        else:
+            opts = {k: v for k, v in rc.items() if k not in ("type", "channel", "kind")}
+    else:
+        _err(errors, where, "channel must be a name or a mapping")
+        return None
+    if ctype not in allowed:
+        _err(errors, where, f"channel must be one of {sorted(allowed)}")
+        return None
+    ch: dict[str, Any] = {"type": ctype}
+    if ctype == "webhook":
+        url = str(opts.get("url") or "")
+        if not _URL_RE.match(url):
+            _err(errors, where, "webhook channel needs url: https://…")
+        ch["url"] = url
+    elif ctype == "command":
+        run = str(opts.get("run") or opts.get("command") or "")
+        if not run.strip():
+            _err(errors, where, "command channel needs 'run:'")
+        ch["run"] = run
+    elif ctype == "smtp":
+        ch["to"] = str(opts.get("to") or "")
+        ch["host"] = str(opts.get("host") or "")
+        if not ch["to"] or not ch["host"]:
+            _err(errors, where, "smtp channel needs at least to: and host:")
+        port = opts.get("port", 587)
+        if not isinstance(port, int) or not (0 < port < 65536):
+            _err(errors, where, "smtp port must be an int 1-65535")
+            port = 587
+        ch["port"] = port
+        ch["starttls"] = bool(opts.get("starttls", True))
+        ch["user"] = str(opts.get("user") or "")
+        ch["from"] = str(opts.get("from") or ch["user"] or "qflow")
+        ps = opts.get("password_secret")
+        if ps is not None and not _ENV_NAME_RE.match(str(ps)):
+            _err(errors, where, "smtp password_secret must be a secrets.toml name")
+        elif ps:
+            ch["password_secret"] = str(ps)
+    elif ctype == "desktop":
+        if opts.get("title"):
+            ch["title"] = str(opts["title"])
+    return ch
+
+
+def _norm_notify(raw: Any, fid: str, errors: list[str],
+                 warnings: list[str]) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        _err(errors, fid, "notify must be a mapping {on: [...], channels: [...]}")
+        return {}
+    out: dict[str, Any] = {}
+    # YAML 1.1 parses the bare key `on:` as boolean True — accept both
+    on = raw.get("on", raw.get(True, ["failed"]))
+    if not isinstance(on, list) or not on:
+        _err(errors, fid, "notify.on must be a non-empty list of run statuses")
+        on = []
+    bad = [s for s in on if s not in NOTIFY_ON]
+    if bad:
+        _err(errors, fid, f"notify.on entries must be in {sorted(NOTIFY_ON)}: {bad}")
+    out["on"] = [s for s in on if s in NOTIFY_ON]
+    chans = raw.get("channels", [])
+    if not isinstance(chans, list):
+        _err(errors, fid, "notify.channels must be a list")
+        chans = []
+    if len(chans) > MAX_NOTIFY_CHANNELS:
+        _err(errors, fid, f"too many notify channels (max {MAX_NOTIFY_CHANNELS})")
+        chans = chans[:MAX_NOTIFY_CHANNELS]
+    out["channels"] = [
+        c for i, rc in enumerate(chans)
+        if (c := _norm_channel(rc, f"{fid}.notify.channels[{i}]", errors)) is not None]
+    if out["on"] and not out["channels"]:
+        warnings.append(f"{fid}: notify.on set but no valid channels — nothing will be sent")
+    return out
+
+
 def load(path: str | Path) -> SpecResult:
     """Parse + validate a flow YAML. Always returns a SpecResult."""
     p = Path(path)
@@ -244,6 +441,31 @@ def load(path: str | Path) -> SpecResult:
             except ImportError:
                 pass
 
+    # ---------------- triggers ----------------
+    # `schedule:` is the v1 spelling — normalized into a cron trigger so
+    # `triggers:` is the single canonical list the engine reads.
+    triggers: list[dict[str, Any]] = []
+    raw_trigs = raw.get("triggers")
+    if raw_trigs is not None:
+        if not isinstance(raw_trigs, list):
+            _err(errors, fid, "'triggers' must be a list")
+        else:
+            if len(raw_trigs) > MAX_TRIGGERS:
+                _err(errors, fid, f"too many triggers (max {MAX_TRIGGERS})")
+                raw_trigs = raw_trigs[:MAX_TRIGGERS]
+            for i, rt in enumerate(raw_trigs):
+                t = _norm_trigger(rt, f"{fid}.triggers[{i}]", errors, warnings)
+                if t is not None and t["kind"] != "manual":
+                    triggers.append(t)
+    if sched and any(t["kind"] == "cron" for t in triggers):
+        warnings.append(f"{fid}: both 'schedule' and a cron trigger set — "
+                        "schedule is folded in as one more cron trigger")
+    if sched:
+        triggers.insert(0, {"kind": "cron", "expr": str(sched),
+                            "enabled": True, "cooldown_s": 0.0, "_legacy": True})
+
+    notify = _norm_notify(raw.get("notify"), fid, errors, warnings)
+
     # ---------------- nodes ----------------
     raw_nodes = raw.get("nodes")
     nodes: dict[str, Node] = {}
@@ -287,6 +509,7 @@ def load(path: str | Path) -> SpecResult:
         wd = rn.get("workdir", "")
         node.workdir = str(Path(wd).expanduser()) if wd else ""
         node.note = str(rn.get("note", ""))
+        node.description = str(rn.get("description") or "")
         for ax in ("x", "y"):
             if isinstance(rn.get(ax), (int, float)):
                 setattr(node, ax, float(rn[ax]))
@@ -313,6 +536,16 @@ def load(path: str | Path) -> SpecResult:
         if not isinstance(env_names, list) or not all(
                 isinstance(x, str) and _ENV_NAME_RE.match(x) for x in env_names):
             _err(errors, nid, "sandbox.env must be a list of env names [A-Za-z_][A-Za-z0-9_]*")
+        elif env_names and (sb.get("net") == "full" or
+                            (kind == "agent" and "net" not in sb)):
+            warnings.append(
+                f"{nid}: env secrets + net access — a secret in the sandbox can "
+                "be sent anywhere; make sure this node needs both")
+        for lk in ("read", "write", "tools", "show"):
+            lv = sb.get(lk)
+            if lv is not None and (not isinstance(lv, list) or not all(
+                    isinstance(x, str) for x in lv)):
+                _err(errors, nid, f"sandbox.{lk} must be a list of paths/names")
         node.sandbox = sb
 
         if kind == "script":
@@ -330,6 +563,18 @@ def load(path: str | Path) -> SpecResult:
                 _err(errors, nid, "agent node requires 'agent' and/or 'prompt'")
             if not node.workdir:
                 warnings.append(f"{nid}: no workdir — agent runs in CWD")
+        elif kind == "notify":
+            node.message = str(rn.get("message", "") or "")
+            node.channel = str(rn.get("channel", "") or "")
+            node.url = str(rn.get("url", "") or "")
+            node.run = str(rn.get("run", "") or "")  # command channel payload
+            if node.channel not in NODE_NOTIFY_CHANNELS:
+                _err(errors, nid,
+                     f"notify node channel must be one of {sorted(NODE_NOTIFY_CHANNELS)}")
+            elif node.channel == "webhook" and not _URL_RE.match(node.url):
+                _err(errors, nid, "webhook notify node needs url: https://…")
+            elif node.channel == "command" and not node.run.strip():
+                _err(errors, nid, "command notify node needs 'run:'")
         elif kind == "fork":
             par = rn.get("parallel", False)
             if not isinstance(par, bool):
@@ -438,6 +683,8 @@ def load(path: str | Path) -> SpecResult:
         on_fail=on_fail,
         on_vram=on_vram,
         layout=raw.get("layout") if isinstance(raw.get("layout"), dict) else {},
+        triggers=triggers,
+        notify=notify,
     )
 
     # cycle / DAG check

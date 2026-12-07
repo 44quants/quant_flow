@@ -13,7 +13,7 @@ import shlex
 from pathlib import Path
 
 from ..spec import Flow, Node
-from . import sandbox
+from . import notify, sandbox
 
 
 def _q(a: str) -> str:
@@ -37,9 +37,25 @@ def _cmd(node: Node) -> list[str]:
     return []
 
 
-def _node_fn(node: Node) -> str:
+def _node_fn(node: Node, flow: Flow) -> str:
     """Emit a bash function that runs one node (sandboxed if possible)."""
     nid = node.id
+    if node.kind == "notify":
+        # daemon dispatches channels itself; in bash we inline the common ones.
+        # {flow}/{node}/{run_id} template vars get static values where known
+        tctx = {"flow": flow.id, "flow_name": flow.name, "node": nid,
+                "run_id": "$QFLOW_RUN_ID", "status": "reached"}
+        msg = notify.render(node.message or "{flow} reached {node}",
+                            tctx).replace("'", "'\\''")
+        body = {
+            "desktop": f"command -v notify-send >/dev/null && notify-send -a QuantFlow 'QuantFlow · {flow.id}' '{msg}' || echo \"[notify] {msg}\"",
+            "webhook": f"curl -fsS -X POST -H 'content-type: application/json' -d '{{\"node\":\"{nid}\",\"message\":\"{msg}\"}}' '{node.url}' || true",
+            "command": notify.render(node.run, tctx),
+        }.get(node.channel, f"echo '[notify] {msg}'")
+        return f"""run_{_sh(nid)}() {{
+  # {nid} — notify node ({node.channel}) — daemon-side in the engine, inlined here
+  {body}
+}}"""
     cmd = _cmd(node)
     env = {
         "QFLOW_RUN_ID": "$QFLOW_RUN_ID",
@@ -110,7 +126,7 @@ def to_bash(flow: Flow) -> str:
     for n in flow.nodes.values():
         if n.kind in ("fork", "join"):
             continue
-        fns.append(_node_fn(n))
+        fns.append(_node_fn(n, flow))
 
     for level in levels:
         nids = [n for n in level if n not in declared_members]
