@@ -359,7 +359,7 @@ async function viewRun(id) {
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg>
     <div class="mm-stack"><button id="follow-btn" class="follow" title="follow the running node — any pan/zoom breaks follow">
       <svg viewBox="0 0 20 20" width="17" height="17"><circle cx="10" cy="10" r="5.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="10" r="1.9" fill="currentColor"/><path d="M10 1v2.6M10 16.4V19M1 10h2.6M16.4 10H19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-    </button><svg id="minimap"></svg></div>
+    </button><svg id="minimap"></svg></div></div>
     <div id="runlog"></div><div class="sysmon" id="monitor"></div></div>`;
   if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
   $('#runlog').addEventListener('click', async e => {  // delegated — survives shell() rewrites
