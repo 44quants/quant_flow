@@ -37,6 +37,7 @@ workflow, spec reference, and the semantics that bite.
 
 ```bash
 uv run qflow doctor                  # deps: bwrap, opencode, ollama, nvidia-smi
+uv run qflow doctor --flow <id|file> # per-flow portability: tools/models/secrets/paths needed
 uv run qflow list                    # flows in the store (same set as UI)
 uv run qflow validate <id|file>      # accepts flow ids too
 uv run qflow new / edit / install / rm  # flow write ops on the store

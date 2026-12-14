@@ -35,6 +35,7 @@ from rich.table import Table
 
 from . import __version__, spec
 from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, ensure_token, load, rotate_token
+from . import preflight
 from .db import DB
 from .engine.executor import run_flow
 
@@ -481,8 +482,9 @@ def remove_flow(ref: str = typer.Argument(..., help="flow id to delete")):
 
 
 @app.command()
-def doctor():
-    """Check system dependencies."""
+def doctor(flow: str = typer.Option(None, "--flow", "-f",
+                                  help="preflight what this flow id/path needs from a host")):
+    """Check system dependencies; --flow also reports a flow's host requirements."""
     checks = [
         ("bubblewrap (bwrap)", "bwrap", "sandbox — REQUIRED for M2 isolation"),
         ("opencode", "opencode", "agent nodes"),
@@ -517,6 +519,30 @@ def doctor():
     t.add_row("daemon token", "[green]present[/]" if tok.exists() else "[dim]first serve[/]",
               "API/UI auth")
     console.print(t)
+
+    if flow:
+        path = _resolve(flow)
+        r = spec.load(path)
+        if not r.ok or not r.flow:
+            for e in r.errors:
+                err_console.print(f"[red]error[/] {e}")
+            raise typer.Exit(1)
+        rows = preflight.report(r.flow, load(), FLOWS_DIR)
+        console.print(f"\nflow [bold]{r.flow.id}[/] — host requirements")
+        if not rows:
+            console.print("[dim]nothing beyond the daemon itself[/]")
+            return
+        t2 = Table("item", "here", "needed by / note", box=None)
+        miss = 0
+        for item, st, note in rows:
+            if st == "miss":
+                miss += 1
+            t2.add_row(item, {"ok": "[green]present[/]",
+                              "miss": "[yellow]missing[/]",
+                              "info": "[dim]info[/]"}[st], note)
+        console.print(t2)
+        console.print(f"[{'yellow' if miss else 'green'}]{miss} missing[/] — "
+                      f"flow {'needs work to run here' if miss else 'can run here'}")
 
 
 @app.command()

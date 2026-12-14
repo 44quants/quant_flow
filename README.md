@@ -103,7 +103,10 @@ dies at logout and overnight triggers silently never fire.
 **Another machine**: `git clone && uv sync && uv run qflow doctor &&
 uv run qflow serve`. Flows/secrets/token are per-machine
 (`~/.local/share/quantflow/`, `~/.config/quantflow/`) — move flows by
-copying YAML files or `PUT /api/flows/<id>`.
+copying YAML files or `PUT /api/flows/<id>`. To see what a flow needs
+on a new host before running it: `qflow doctor --flow <id-or-path>` —
+scans the spec and reports missing tools, models, secrets, paths,
+triggers and notify channels.
 
 ## How launching works
 

@@ -183,3 +183,8 @@ curl -H "$H" -X POST :8400/api/runs/<rid>/cancel  # pending → cancelled
 
 `qflow export <id> -o run.sh` produces standalone bash — useful to review
 exactly what will execute before running it live.
+
+Porting a flow to another machine: the YAML carries no secrets, personas
+or model blobs — `qflow doctor --flow <id|file>` reports exactly what the
+host must provide (tools in script bodies, ollama models, secrets.toml
+names, sandbox/workdir paths, trigger targets).
