@@ -8,7 +8,8 @@ description: Author, validate, install and run QuantFlow flows — YAML activity
 QuantFlow runs flows = UML-style activity diagrams. Nodes are `script`
 (bash) or `agent` (headless `opencode run --agent X --auto --model M`),
 linked by edges, fan-out/in through `fork`/`join` bars. One store:
-`~/.local/share/quantflow/flows/*.yaml` — flows are user data (personal
+`~/.local/share/quantflow/flows/*.yaml` (or `flows_dir` from
+`~/.config/quantflow/config.toml`) — flows are user data (personal
 paths, scripts, secrets names); never save them inside the repo
 (`flows/` is gitignored). Daemon `qflow serve` :8400 owns
 ALL launching (trigger engine, run queue, notifier, kill-switch) — runs

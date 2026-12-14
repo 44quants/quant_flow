@@ -78,9 +78,11 @@ nodes:
     run: echo hello
 ```
 
-Flows live in `~/.local/share/quantflow/flows/` — copy YAML in/out,
-that's it. Flows are user data: they carry your paths, scripts and
-secrets names, so they stay out of the repo (`flows/` is gitignored).
+Flows live in the store — `~/.local/share/quantflow/flows/` by default,
+or `flows_dir` in `~/.config/quantflow/config.toml` if you point it
+elsewhere — copy YAML in/out, that's it. Flows are user data: they carry
+your paths, scripts and secrets names, so they stay out of the repo
+(`flows/` is gitignored).
 
 ## Keeping it running (production)
 

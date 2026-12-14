@@ -34,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, ensure_token, load, rotate_token
+from .config import CONF_DIR, DATA_DIR, DB_PATH, RUNS_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import run_flow
@@ -51,8 +51,13 @@ def _db() -> DB:
     return DB(DB_PATH)
 
 
+def _flows_dir() -> Path:
+    """Store dir — config.toml `flows_dir` wins, default is the const."""
+    return load().flows_dir
+
+
 def _resolve(ref: str) -> Path:
-    p = spec.find_flow(ref, FLOWS_DIR)
+    p = spec.find_flow(ref, _flows_dir())
     if not p:
         err_console.print(f"[red]flow '{ref}' not found[/] — give a path or an id from 'qflow list'")
         raise typer.Exit(2)
@@ -88,7 +93,8 @@ def validate(ref: str = typer.Argument(..., help="flow id or spec file path")):
 
 def _all_flow_files() -> list[Path]:
     """Every flow file in the store."""
-    return sorted(FLOWS_DIR.glob("*.y*ml")) if FLOWS_DIR.is_dir() else []
+    d = _flows_dir()
+    return sorted(d.glob("*.y*ml")) if d.is_dir() else []
 
 
 @app.command("list")
@@ -96,7 +102,7 @@ def list_flows():
     """List flows in the store (same set as the UI)."""
     files = _all_flow_files()
     if not files:
-        console.print(f"[dim]no flows in {FLOWS_DIR}[/]")
+        console.print(f"[dim]no flows in {_flows_dir()}[/]")
         return
     t = Table("id", "name", "nodes", "schedule", "file", box=None)
     for f in files:
@@ -432,9 +438,10 @@ def pull(name: str = typer.Argument(..., help="model name, e.g. qwen3.5:4b")):
 @app.command()
 def new(fid: str = typer.Argument(..., help="flow id (slug)")):
     """Scaffold a minimal flow in the user store."""
-    FLOWS_DIR.mkdir(parents=True, exist_ok=True)
-    p = FLOWS_DIR / f"{fid}.yaml"
-    if p.exists() or spec.find_flow(fid, FLOWS_DIR):
+    d = _flows_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{fid}.yaml"
+    if p.exists() or spec.find_flow(fid, d):
         err_console.print(f"[red]flow '{fid}' already exists[/]")
         raise typer.Exit(2)
     p.write_text(f'id: {fid}\nname: {fid}\nnodes:\n'
@@ -464,8 +471,9 @@ def install(file: Path = typer.Argument(..., help="flow yaml to install")):
         raise typer.Exit(1)
     for w in r.warnings:
         err_console.print(f"[yellow]warn[/] {w}")
-    FLOWS_DIR.mkdir(parents=True, exist_ok=True)
-    dest = FLOWS_DIR / f"{r.flow.id}.yaml"
+    d = _flows_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    dest = d / f"{r.flow.id}.yaml"
     shutil.copyfile(file, dest)
     console.print(f"[green]✓[/] installed {r.flow.id} → {dest}")
 
@@ -473,7 +481,7 @@ def install(file: Path = typer.Argument(..., help="flow yaml to install")):
 @app.command("rm")
 def remove_flow(ref: str = typer.Argument(..., help="flow id to delete")):
     """Delete a flow from the store."""
-    p = spec.find_flow(ref, FLOWS_DIR)
+    p = spec.find_flow(ref, _flows_dir())
     if not p:
         err_console.print(f"[red]flow '{ref}' not found[/] — see 'qflow list'")
         raise typer.Exit(2)
@@ -527,7 +535,7 @@ def doctor(flow: str = typer.Option(None, "--flow", "-f",
             for e in r.errors:
                 err_console.print(f"[red]error[/] {e}")
             raise typer.Exit(1)
-        rows = preflight.report(r.flow, load(), FLOWS_DIR)
+        rows = preflight.report(r.flow, load(), _flows_dir())
         console.print(f"\nflow [bold]{r.flow.id}[/] — host requirements")
         if not rows:
             console.print("[dim]nothing beyond the daemon itself[/]")

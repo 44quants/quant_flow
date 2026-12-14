@@ -35,6 +35,8 @@ def load() -> Config:
         cfg.ollama_url = raw.get("ollama_url", cfg.ollama_url)
         cfg.port = int(raw.get("port", cfg.port))
         cfg.vram_overhead = float(raw.get("vram_overhead", cfg.vram_overhead))
+        if raw.get("flows_dir"):
+            cfg.flows_dir = Path(raw["flows_dir"]).expanduser()
     return cfg
 
 
