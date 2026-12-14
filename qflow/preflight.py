@@ -37,17 +37,18 @@ _BASH_BUILTINS = {
 }
 _WORD = re.compile(r"[A-Za-z_][\w.+-]*")
 _SPLIT = re.compile(r"[|&;(){}<>\n`]+")
+_QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
 
 
 def _script_tools(run: str) -> list[str]:
     """Command-position words in a bash body — heuristic, not a parse.
 
     First plain word of every segment is command position in bash
-    (VAR=x assignment prefixes are skipped). Quoted content can produce
-    false positives; that's fine for a "probably needs" report.
+    (VAR=x assignment prefixes are skipped). Quoted content is blanked
+    first — grep patterns and echo strings are not tools.
     """
     out: list[str] = []
-    for seg in _SPLIT.split(run):
+    for seg in _SPLIT.split(_QUOTED.sub(" ", run)):
         seg = seg.strip()
         if not seg or seg.startswith("#"):
             continue
