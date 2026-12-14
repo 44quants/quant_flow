@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><meta charset="UTF-8"><title>QuantFlow login</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="stylesheet" href="/static/style.css"></head><body>
+<div class="login-card">
+  <img src="/static/logo.svg" alt="">
+  <h2>QuantFlow is locked</h2>
+  <p class="muted">paste the daemon token — <code>qflow token</code> prints it on the host<br>(it lives in <code>~/.config/quantflow/token</code>)</p>
+<form style="display:flex;flex-direction:column;gap:12px" onsubmit="event.preventDefault();fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:document.getElementById('t').value})}).then(r=>{if(r.ok)location='/';else document.getElementById('login-err').textContent='bad token'}).catch(()=>{document.getElementById('login-err').textContent='server unreachable'})">
+<input id="t" type="password" placeholder="token" spellcheck="false" autocomplete="off" autofocus>
+<div class="m-err" id="login-err"></div>
+<button class="primary" type="submit">unlock</button></form>
+<p class="muted small" style="margin:0">tip: <code>qflow token</code> prints a one-click login URL</p>
+</div></body></html>

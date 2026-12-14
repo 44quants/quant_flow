@@ -23,7 +23,7 @@ const api = {
 };
 
 // ---------------------------------------------------------------- login
-// token in URL (from `qflow auth url` / serve banner) → cookie via /api/login
+// token in URL (from `qflow token` / serve banner) → cookie via /api/login
 function showLogin() {
   if (loginShown) return;
   loginShown = true;

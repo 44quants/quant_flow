@@ -42,12 +42,14 @@ def ensure_token(conf_dir: Path = CONF_DIR) -> str:
     """Daemon auth token — generated once, lives in conf dir (mode 600).
 
     Read it with `qflow token`; API clients send it as
-    `Authorization: Bearer <token>` or the qf_token cookie.
+    `Authorization: Bearer <token>` or the qflow_token cookie.
     """
     f = conf_dir / "token"
     try:
         t = f.read_text().strip()
         if t:
+            if f.stat().st_mode & 0o077:
+                f.chmod(0o600)
             return t
     except FileNotFoundError:
         pass

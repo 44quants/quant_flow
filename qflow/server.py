@@ -4,7 +4,7 @@ qflow serve → http://127.0.0.1:8400
 
 The daemon owns everything: the run queue (single lane — runs serialize),
 the trigger engine (cron/file/flow-event/webhook), notifications, secrets
-and the API+UI. Every endpoint needs the auth token (Bearer or qf_token
+and the API+UI. Every endpoint needs the auth token (Bearer or qflow_token
 cookie) except the login page, /api/health, /api/login, static assets and
 /api/hooks (per-hook keys instead). `qflow token` prints it.
 """
@@ -25,7 +25,8 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse, JSONResponse, RedirectResponse, StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -300,33 +301,34 @@ def create_app(cfg: Config) -> FastAPI:
     # Token auth + host/origin guards. Localhost-only doesn't stop drive-by
     # browser POSTs to 127.0.0.1 — the token does; the Host/Origin checks
     # stop DNS-rebinding and cross-site form posts before that.
-    OPEN_PATHS = {"/", "/api/health", "/api/login", "/favicon.ico"}
+    OPEN_PATHS = {"/login", "/api/health", "/api/login", "/favicon.ico"}
     LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
     @app.middleware("http")
     async def auth(req: Request, call_next):
         path = req.url.path
-        if (path in OPEN_PATHS or path.startswith("/static/")
-                or path.startswith("/api/hooks/")):
-            return await call_next(req)
-        host = (req.headers.get("host") or "").split(":")[0]
+        host = (req.headers.get("host") or "").rsplit(":", 1)[0].strip("[]")
         if host not in LOCAL_HOSTS:
-            return JSONResponse({"error": "forbidden host"}, 403)
+            return JSONResponse({"detail": "forbidden host"}, 403)
         if req.method in ("POST", "PUT", "DELETE", "PATCH"):
             origin = req.headers.get("origin")
             if origin is not None:
-                oh = origin.split("://", 1)[-1].split(":")[0]
+                oh = (origin.split("://", 1)[-1]
+                      .rsplit(":", 1)[0].strip("[]"))
                 if oh not in LOCAL_HOSTS:
-                    return JSONResponse({"error": "forbidden origin"}, 403)
+                    return JSONResponse({"detail": "forbidden origin"}, 403)
+        if (path in OPEN_PATHS or path.startswith("/static/")
+                or path.startswith("/api/hooks/")):
+            return await call_next(req)
         tok = ((req.headers.get("authorization") or "")
                .removeprefix("Bearer ").strip()
-               or req.headers.get("x-qflow-token")
-               or req.cookies.get("qf_token")
+               or req.cookies.get("qflow_token")
                or req.query_params.get("token"))
         if not tok or not hmac.compare_digest(tok, token):
-            return JSONResponse(
-                {"error": "unauthorized — run `qflow token` for the API token"},
-                401)
+            if path.startswith("/api/") or req.method != "GET":
+                return JSONResponse({"detail": "unauthorized — run "
+                                            "`qflow token` for the API token"}, 401)
+            return RedirectResponse("/login")
         return await call_next(req)
 
     @app.get("/api/health")
@@ -336,10 +338,14 @@ def create_app(cfg: Config) -> FastAPI:
     @app.post("/api/login")
     def login(body: LoginBody):
         if not hmac.compare_digest(body.token.strip(), token):
-            return JSONResponse({"error": "bad token"}, 401)
+            return JSONResponse({"ok": False}, 401)
         r = JSONResponse({"ok": True})
-        r.set_cookie("qf_token", token, httponly=True, samesite="strict")
+        r.set_cookie("qflow_token", token, httponly=True, samesite="strict")
         return r
+
+    @app.get("/login", include_in_schema=False)
+    def login_page():
+        return FileResponse(WEB / "login.html")
 
     @app.get("/api/me")
     def me() -> dict:
