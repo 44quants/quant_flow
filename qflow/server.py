@@ -202,7 +202,10 @@ class RunQueue:
                 self._flow_of[run_id] = flow.id
 
             def emit(ev: dict) -> None:
-                self.bus.publish(ev)
+                # tag every run-scoped event — run views filter on run_id,
+                # without it a pending run's view absorbs other runs' node
+                # events (states, log focus, "watching" header)
+                self.bus.publish({"run_id": run_id, **ev})
                 try:
                     self.on_event(ev)
                 except Exception:

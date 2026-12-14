@@ -156,6 +156,10 @@ cron view. Deployment for real machines: systemd user unit in
   run-view monitor, same-flow dedup (409 on concurrent launch).
 - `qflow/sysmon.py` samples nvidia-smi + /proc deltas + `ollama ps` →
   `GET /api/sys`; the run view's bottom monitor strip polls it every 2s.
+- SSE events emitted through the queue are tagged `run_id` (incl.
+  node_start/node_end/log/warn) — run views filter on it; without it a
+  pending run's view absorbs a different run's node events. Global bus
+  events (`queue`, `trigger_fire`, engine `warn`s) stay untagged.
 - `flows/defcon-fomo.yaml` is the faithful port of both bots' run.sh
   (sweep → agent → wait-obs → normalize → sweep → publish.sh → git
   commit ×2 as fork branches — chain failures isolate like the original).

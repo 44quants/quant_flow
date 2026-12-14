@@ -607,6 +607,8 @@ async function viewRun(id) {
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
     if (!load.seeded) {
       load.seeded = true;
+      if (d.run.status === 'pending')
+        feed('ev dim', '', '◔ queued — waiting for the run lane');
       seedsFrom(lastNodes);
       if (runDone) feed('ev fin', '', `■ run ${lastStatus || 'done'}`, lastFinTs);
       // auto-focus whatever is running — its log streams in
@@ -622,6 +624,7 @@ async function viewRun(id) {
   }, 1500);
   const es = subscribe(ev => {
     if (ev.run_id && ev.run_id !== id) return;
+    if (ev.type === 'run_start') load();           // queued run took the lane — refresh header/status
     if (ev.type === 'node_start') {
       g.setNodeState(ev.node, 'running');
       startedAt[ev.node] = Date.now();
@@ -641,6 +644,7 @@ async function viewRun(id) {
     if (ev.type === 'warn') feed('ev warn', ev.node, `⚠ ${ev.msg || ''}`);
     if (ev.type === 'run_done') { feed('ev fin', '', `■ run ${ev.status || 'done'}`); load(); }
   });
+  load();   // close the gap between the first load() and subscribe()
   return () => { es.close(); mon.stop(); clearInterval(tick); cancelAnimationFrame(track._raf); };
 }
 
