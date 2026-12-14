@@ -114,9 +114,11 @@ Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
 - **`model`** is passed as `opencode run --model` and wins over agent
   frontmatter, project `opencode.jsonc`, and global config — it is NOT a
   hint. Empty/omitted `model:` = no flag → agent default chain applies.
-- **Fork chains run serially** — everything schedules on one GPU;
-  `parallel: true` is accepted but ignored (logged). Don't design for
-  concurrency.
+- **Fork chains run serially** by default. `parallel: true` + declared
+  `branches:` threads the chains — concurrent VRAM need = Σ branch peaks,
+  gated at validate-time AND at run-time against actual free VRAM
+  (`on_vram: fail|warn`). Parallel on an edge fan-out fork does nothing.
+  Design for it only when the branches are small models or CPU work.
 - **Sandbox is deny-by-default** (bwrap): ro filesystem (workdir + run
   dir rw), `net: none`, clean env, own PID ns, tmpfs /tmp. Agents get
   `net: full` implicitly. Open only what you need:

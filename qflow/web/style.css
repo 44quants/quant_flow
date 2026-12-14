@@ -394,6 +394,11 @@ a.fcard { text-decoration: none; color: inherit; }
 .kind-tag { font-size: 9px; }
 .temp-edge { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 5 5; }
 .fork-label { fill: var(--dim); font-size: 9px; }
+/* parallel fork — loud by design: ∥ badge + amber-tinted bar (fill only —
+   state strokes must keep winning on running/done/failed) */
+.node.fork .body.par { fill: color-mix(in srgb, var(--node-bar) 80%, var(--accent)); }
+.fork-label.par { fill: var(--accent); font-weight: 700; }
+.par-glyph { fill: var(--accent); font-size: 10px; font-weight: 700; }
 
 /* run detail */
 #runview { display: grid; grid-template-columns: 1fr auto;

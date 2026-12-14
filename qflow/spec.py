@@ -84,7 +84,7 @@ class Node:
     on_fail: str = "stop"
     sandbox: dict[str, Any] = field(default_factory=dict)
     branches: list[list[str]] = field(default_factory=list)
-    parallel: bool = False  # fork-only: reserved — execution is always sequential for now
+    parallel: bool = False  # fork-only: run declared branches: chains concurrently
     note: str = ""
     description: str = ""
     message: str = ""          # notify node: message template
@@ -607,6 +607,8 @@ def load(path: str | Path) -> SpecResult:
                     chain.append(bid)
                 parsed.append(chain)
             node.branches = parsed
+        if kind != "fork" and rn.get("parallel"):
+            warnings.append(f"{nid}: 'parallel' is fork-only — ignored on {kind}")
         nodes[nid] = node
 
     # ---------------- edges ----------------
@@ -699,6 +701,10 @@ def load(path: str | Path) -> SpecResult:
         for nd in flow.nodes.values():
             if nd.kind == "fork" and not flow.resolve_branches(nd):
                 _err(errors, nd.id, "fork has no branches (declare 'branches:' or wire edges out of it)")
+            elif nd.kind == "fork" and nd.parallel and not nd.branches:
+                warnings.append(
+                    f"{nd.id}: 'parallel: true' on an edge fan-out fork has no "
+                    "effect — declare 'branches:' to run chains concurrently")
 
     return SpecResult(flow if not errors else None, errors, warnings)
 

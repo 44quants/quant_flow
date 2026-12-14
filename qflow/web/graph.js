@@ -294,9 +294,15 @@ export class Graph {
           g.appendChild(d);
         });
       } else if (n.kind === 'fork' || n.kind === 'join') {
+        // parallel forks are loud: ∥ glyph in the bar + amber label — the
+        // user must see that chains share the box (VRAM sums, side effects
+        // race) before they run it
+        const par = n.kind === 'fork' && n.props?.parallel;
         g.innerHTML = `
-          <rect class="body" width="${n.w}" height="${n.h}" rx="4"/>
-          <text class="fork-label" x="${n.w / 2}" y="${n.h + 14}" text-anchor="middle">${n.kind}${n.kind === 'fork' ? ' ▸▸▸' : ' ▸▸▮'}</text>`;
+          <rect class="body${par ? ' par' : ''}" width="${n.w}" height="${n.h}" rx="4"/>
+          ${par ? `<text class="par-glyph" x="${n.w / 2}" y="${n.h / 2 + 3.5}" text-anchor="middle">∥</text>` : ''}
+          <text class="fork-label${par ? ' par' : ''}" x="${n.w / 2}" y="${n.h + 14}" text-anchor="middle">${par ? '∥ ' : ''}${n.kind}${n.kind === 'fork' ? ' ▸▸▸' : ' ▸▸▮'}</text>` +
+          (par ? '<title>parallel fork — branches run concurrently; VRAM need = Σ branch peaks</title>' : '');
       } else {
         const title = (n.props?.name || n.id).slice(0, 30);
         // the sub line: agent = model (wrapped to 2 lines at / : - _ boundaries),

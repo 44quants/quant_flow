@@ -1178,10 +1178,16 @@ async function viewEditor(fid) {
       return;
     }
     if (n.kind === 'fork' || n.kind === 'join') {
+      const nchains = (n.props.branches || []).length;
       pb.innerHTML = `<div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
         <div class="field"><label>note</label><input id="p-note" value="${esc(p.note || '')}"></div>
+        ${n.kind === 'fork' ? `
+        <div class="field"><label class="chk"><input type="checkbox" id="p-par" ${p.parallel ? 'checked' : ''}> parallel — chains run concurrently (∥)</label>
+          <div class="muted small">${nchains ? `${nchains} declared chains` : 'needs declared <code>branches:</code> in YAML — edge fan-out stays sequential'} — VRAM need sums across chains</div></div>` : ''}
         <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
       bindProps(n, ['id', 'note']);
+      const par = $('#p-par');
+      if (par) par.onchange = () => { n.props.parallel = par.checked; g.render(); g.onChange(); };
       return;
     }
     const curModel = p.model || '', stripped = curModel.replace(/^ollama\//, '');

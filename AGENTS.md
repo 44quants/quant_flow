@@ -98,10 +98,17 @@ channels `desktop`, `webhook: <url>` or `{type: webhook, url}`,
 `command: <run>` / `{type: command, run}`, `{type: smtp, to, host, port,
 user, password_secret}` (smtp password = secrets.toml name, daemon-side).
 
-Execution is currently sequential: `parallel: true` on a fork is ignored
-(the run logs a note) and fork `branches:` chains run one at a time —
-everything serializes on the single GPU. A fork without `branches:` is a
-marker — its edge fan-out is ordered by the same topological walk.
+Execution is sequential by default. The one concurrency point: a fork
+with declared `branches:` AND `parallel: true` runs its chains in
+threads — sibling chains share the box, so concurrent VRAM need = Σ
+branch peaks (design-time `validate_flow` checks it against the budget,
+a runtime `free_gb` gate re-checks before the chains launch; `on_vram`
+decides fail vs warn). A failing chain aborts only itself; the kill-
+switch reaps every in-flight branch. Forks without `parallel` serialize
+their chains; a fork without `branches:` (edge fan-out) is a marker —
+its fan-out is ordered by the same topological walk and stays
+sequential. Parallel forks are loud in the UI: ∥ badge + amber bar on
+the node, `∥ parallel` chip on the flow card, `∥` log lines in the run.
 
 Data passes through the shared run workspace: nodes get `QFLOW_RUN_DIR`,
 `QFLOW_ARTIFACTS`, `QFLOW_NODE_ID` env vars; `produces:` files are collected
@@ -140,7 +147,9 @@ cron view. Deployment for real machines: systemd user unit in
   checking VRAM use — QuantSieve runs own the GPUs when active; the engine
   reads `ollama ps` free-VRAM but cross-tool races are possible.
 - verify: `uv run qflow validate <yaml>` + a `hello` run; canvas changes:
-  `node --check qflow/web/*.js`.
+  `node --check qflow/web/*.js`. Executor changes: `uv run python
+  tests/test_parallel.py` (parallel-fork suite — timing, isolation,
+  kill-switch, VRAM gate, barrier, spec warnings).
 - `qflow/web/apple-touch-icon.png` is GENERATED from `logo.svg` (Omarchy
   webapp icon auto-detect, served at `/static/`) — after changing the
   logo, regenerate: `rsvg-convert -w 512 -h 512 qflow/web/logo.svg |

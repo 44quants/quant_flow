@@ -250,7 +250,7 @@ class RunQueue:
 def _safety_flags(f: spec.Flow) -> list[str]:
     """Risk badges for the UI: a flow that can both touch secrets and reach
     the network is an exfiltration vector — make it visible, not hidden."""
-    has_net = has_env = has_open = False
+    has_net = has_env = has_open = has_par = False
     for n in f.nodes.values():
         sb = n.sandbox or {}
         if sb.get("net") == "full" or (n.kind == "agent" and "net" not in sb):
@@ -259,7 +259,11 @@ def _safety_flags(f: spec.Flow) -> list[str]:
             has_env = True
         if sb.get("open"):
             has_open = True
+        if n.kind == "fork" and n.parallel:
+            has_par = True
     out = []
+    if has_par:
+        out.append("∥ parallel")
     if has_open:
         out.append("open")
     if has_env and has_net:
@@ -827,7 +831,7 @@ def create_app(cfg: Config) -> FastAPI:
                 "GET /api/secrets — names only · PUT /api/secrets {name, value} — write-once",
                 "GET /api/schedules — cron triggers + next_fire",
             ],
-            "spec": "see flows/*.yaml — nodes: {id, kind: script|agent|notify|fork|join, run, workdir, agent, model, prompt, message, channel, url, produces, timeout_min, on_fail, sandbox{net,write,read,tools,env,show,open}}; fork needs branches:[[ids]…] or edges fanning out; edges: [[from,to]]; virtual: start, end",
+            "spec": "see flows/*.yaml — nodes: {id, kind: script|agent|notify|fork|join, run, workdir, agent, model, prompt, message, channel, url, produces, timeout_min, on_fail, sandbox{net,write,read,tools,env,show,open}}; fork needs branches:[[ids]…] or edges fanning out — parallel:true + declared branches: runs chains concurrently; edges: [[from,to]]; virtual: start, end",
             "triggers": "flow-level `triggers:` list — kinds: cron{expr}, file{globs,debounce_s}, flow{flow,status,pass_artifacts}, webhook{name}; common: enabled, cooldown_s; `schedule:` is a legacy alias for a cron trigger",
             "notify": "flow-level `notify: {on:[completed,failed,aborted], channels:[…]}` for run lifecycle; `kind: notify` node for mid-flow; channels: desktop|webhook{url}|smtp{to,host,port,user,password_secret}|command{run}",
             "conventions": [

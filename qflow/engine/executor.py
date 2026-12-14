@@ -1,8 +1,10 @@
 """Flow executor.
 
-Model: topological levels, each level's nodes run sequentially — parallel
-execution is currently disabled everywhere (`parallel: true` is ignored
-with a log note; fork `branches:` chains also run one at a time).
+Model: topological levels, each level's nodes run sequentially. The one
+concurrency point: a fork with declared `branches:` AND `parallel: true`
+runs its chains in threads — the validator + a runtime free-VRAM gate
+bound the combined footprint. Forks without `parallel` serialize their
+chains; edge fan-out (fork without `branches:`) stays sequential always.
 Joins are barriers — nothing past a join starts until everything before
 it finished, by construction.
 
@@ -161,7 +163,8 @@ class _Ctx:
 
     def __init__(self, flow: Flow, db: DB, run_id: str, run_dir: Path,
                  conf_dir: Path, emit: Emit, handle: RunHandle,
-                 sizes: dict[str, float], overhead: float):
+                 sizes: dict[str, float], overhead: float,
+                 ollama_url: str):
         self.flow = flow
         self.db = db
         self.run_id = run_id
@@ -170,6 +173,7 @@ class _Ctx:
         self.handle = handle
         self.sizes = sizes
         self.overhead = overhead
+        self.ollama_url = ollama_url
         self.state: dict[str, Any] = {
             "run_id": run_id, "flow_id": flow.id, "status": "running",
             "nodes": {}, "started": time.time(),
@@ -315,7 +319,8 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
 
 
 def _run_level(nids: list[str], ctx: _Ctx) -> None:
-    """Run one topo level — nodes sequentially (parallel execution disabled).
+    """Run one topo level — nodes sequentially (declared-branch forks may
+    thread internally via _run_fork).
 
     A node failing with on_fail=stop aborts the run (in-flight siblings are
     reaped via the handle). on_fail=continue failures are absorbed.
@@ -362,8 +367,10 @@ def _run_level(nids: list[str], ctx: _Ctx) -> None:
 
 
 def _run_fork(fork: Node, ctx: _Ctx) -> str:
-    """Declared-branch fork: chains run one at a time (parallel disabled).
-    A chain aborts on a stop-failure; the fork fails if any chain aborted."""
+    """Declared-branch fork. `parallel: true` runs the chains in threads —
+    sibling chains share the box, so concurrent VRAM need = Σ branch peaks
+    and a stop-failure aborts only its own chain. Otherwise chains run one
+    at a time (serialized GPU). The fork fails if any chain aborted."""
     nid = fork.id
     ctx.mark(nid, status="running")
     ctx.db.node_status(ctx.run_id, nid, "running")
@@ -374,32 +381,61 @@ def _run_fork(fork: Node, ctx: _Ctx) -> str:
                   "line": f"fork needs ~{need:.1f} GB across {len(chains)} branches"})
     chain_aborted: dict[int, bool] = {}
 
+    def skip(bid: str) -> None:
+        ctx.mark(bid, status="skipped")
+        ctx.db.node_status(ctx.run_id, bid, "skipped")
+        ctx.emit({"type": "node_end", "node": bid, "status": "skipped"})
+
     def branch_worker(i: int, chain: list[str]) -> None:
         for bid in chain:
             if ctx.handle.aborted:
-                ctx.mark(bid, status="skipped")
-                ctx.db.node_status(ctx.run_id, bid, "skipped")
+                skip(bid)
                 continue
             status, _ = _exec_node(ctx.flow.nodes[bid], ctx)
             if status == "failed" and ctx.flow.nodes[bid].on_fail == "stop":
                 chain_aborted[i] = True
                 for rest in chain[chain.index(bid) + 1:]:
-                    ctx.mark(rest, status="skipped")
-                    ctx.db.node_status(ctx.run_id, rest, "skipped")
+                    skip(rest)
                 return
             if status == "aborted":
                 chain_aborted[i] = True
+                for rest in chain[chain.index(bid) + 1:]:
+                    skip(rest)
                 return
 
     if fork.parallel:
+        # runtime gate: Σ branch peaks must fit what is actually free NOW —
+        # the design-time validate_flow checked against the total budget
+        free = vram.free_gb(ctx.ollama_url)
         ctx.emit({"type": "log", "node": nid,
-                  "line": "parallel execution is disabled — running chains sequentially"})
-    # sequential fork: chains run one at a time (serialized GPU),
-    # but a stop-failure still aborts only its own chain
-    for i, ch in enumerate(chains):
-        if ctx.handle.aborted:
-            break
-        branch_worker(i, ch)
+                  "line": f"∥ parallel fork: {len(chains)} chains run concurrently"
+                          + (f" (free VRAM ~{free:.1f} GB)" if free is not None
+                             else " (free VRAM unknown — ungated)")})
+        if free is not None and need > free:
+            msg = (f"parallel fork '{nid}' needs ~{need:.1f} GB but only "
+                   f"{free:.1f} GB free")
+            ctx.emit({"type": "warn", "node": nid, "msg": msg})
+            if ctx.flow.on_vram == "fail":
+                for ch in chains:
+                    for bid in ch:
+                        skip(bid)
+                ctx.mark(nid, status="failed")
+                ctx.db.node_status(ctx.run_id, nid, "failed")
+                ctx.emit({"type": "node_end", "node": nid, "status": "failed"})
+                return "failed"
+        threads = [threading.Thread(target=branch_worker, args=(i, ch),
+                                    name=f"qflow-{ctx.run_id}-{nid}-{i}",
+                                    daemon=True)
+                   for i, ch in enumerate(chains)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    else:
+        for i, ch in enumerate(chains):
+            if ctx.handle.aborted:
+                break
+            branch_worker(i, ch)
 
     failed = any(chain_aborted.values())
     status = "failed" if failed and not ctx.handle.aborted else (
@@ -451,7 +487,8 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
         db.add_run(run_id, flow.id, flow.name, spec_snapshot(flow))
     sizes = vram.model_sizes(ollama_url) if any(
         n.kind == "agent" for n in flow.nodes.values()) else {}
-    ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes, overhead)
+    ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes,
+               overhead, ollama_url)
     ctx.trigger = {"kind": trigger.get("kind", "manual"), **(payload or {})}
     if trigger.get("kind") != "manual":
         ctx.state["trigger"] = ctx.trigger
