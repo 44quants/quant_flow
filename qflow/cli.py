@@ -34,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, ensure_token, load
+from .config import CONF_DIR, DATA_DIR, DB_PATH, FLOWS_DIR, RUNS_DIR, ensure_token, load, rotate_token
 from .db import DB
 from .engine.executor import run_flow
 
@@ -312,13 +312,15 @@ def cancel(run_id: str = typer.Argument(..., help="queued run id to drop (daemon
 
 
 @app.command()
-def token():
+def token(rotate: bool = typer.Option(False, "--rotate", help="generate a NEW token, invalidating the old one")):
     """Print the daemon auth token + a ready login URL."""
     cfg = load()
-    tok = ensure_token(CONF_DIR)
+    tok = rotate_token(CONF_DIR) if rotate else ensure_token(CONF_DIR)
     console.print(f"[bold]token[/] {tok}")
     console.print(f"[bold]login[/] http://127.0.0.1:{cfg.port}/?token={tok}")
     console.print("[dim]API: Authorization: Bearer <token> — env override: QFLOW_TOKEN[/]")
+    if rotate:
+        console.print("[dim]old token invalidated — restart a running daemon to apply[/]")
 
 
 @app.command()

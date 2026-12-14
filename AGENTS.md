@@ -19,7 +19,8 @@ workflow, spec reference, and the semantics that bite.
   webhook endpoint. Down = nothing fires.
 - **Auth**: every endpoint needs `Authorization: Bearer <token>` — the
   token lives at `~/.config/quantflow/token` (auto-generated, `qflow token`
-  prints it; `QFLOW_TOKEN` env override). Browsers log in at `/login` or via
+  prints it; `qflow token --rotate` invalidates & mints a new one —
+  restart a running daemon to apply; `QFLOW_TOKEN` env override). Browsers log in at `/login` or via
   the `?token=` URL (sets the `qflow_token` cookie). `/api/hooks` uses
   per-hook keys.
 - **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
