@@ -39,6 +39,10 @@ def load() -> Config:
             cfg.flows_dir = Path(raw["flows_dir"]).expanduser()
         if raw.get("db_path"):
             cfg.db_path = Path(raw["db_path"]).expanduser()
+        if raw.get("runs_dir"):
+            cfg.runs_dir = Path(raw["runs_dir"]).expanduser()
+        if raw.get("data_dir"):
+            cfg.home = Path(raw["data_dir"]).expanduser()
     return cfg
 
 

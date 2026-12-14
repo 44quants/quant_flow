@@ -36,7 +36,10 @@ workflow, spec reference, and the semantics that bite.
 - **Runs**: SQLite at `db_path` (default
   `~/.local/share/quantflow/qflow.db`; this machine:
   `/mnt/data/quant_flow/db/qflow.db`); workspaces at
-  `runs/<id>/{logs,artifacts,status.json,trigger.json}`; SSE stream
+  `runs_dir/<id>/{logs,artifacts,status.json,trigger.json}` (default
+  `~/.local/share/quantflow/runs`; here `/mnt/data/quant_flow/runs`).
+  `data_dir` moves the remaining UI state (`flow-order.json`).
+  SSE stream
   `GET /api/events`. Runs are QUEUED — `POST …/run` returns a `pending`
   run_id that becomes `running` when the single lane frees.
 

@@ -34,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, RUNS_DIR, ensure_token, load, rotate_token
+from .config import CONF_DIR, DATA_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import run_flow
@@ -154,7 +154,7 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
             else:
                 err_console.print(f"[red]run {ev['run_id']} → failed[/] {ev.get('error', '')}")
 
-    res = run_flow(flow, _db(), RUNS_DIR, CONF_DIR, emit=emit)
+    res = run_flow(flow, _db(), load().runs_dir, CONF_DIR, emit=emit)
     from .engine import notify
     notify.run_done(flow, res, CONF_DIR, emit)
     if res["status"] != "completed":
