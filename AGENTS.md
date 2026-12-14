@@ -138,6 +138,11 @@ cron view. Deployment for real machines: systemd user unit in
   reads `ollama ps` free-VRAM but cross-tool races are possible.
 - verify: `uv run qflow validate <yaml>` + a `hello` run; canvas changes:
   `node --check qflow/web/*.js`.
+- `qflow/web/apple-touch-icon.png` is GENERATED from `logo.svg` (Omarchy
+  webapp icon auto-detect, served at `/static/`) — after changing the
+  logo, regenerate: `rsvg-convert -w 512 -h 512 qflow/web/logo.svg |
+  magick png:- -trim +repage -resize 240x240 -gravity center -background
+  none -extent 256x256 qflow/web/apple-touch-icon.png`
 - data flow rule: `/tmp` is tmpfs per node — nodes exchange data via
   `$QFLOW_RUN_DIR` + `produces:` → `runs/<id>/artifacts/<node>/`, never
   by sharing a workdir path.
