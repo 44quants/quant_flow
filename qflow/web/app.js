@@ -681,7 +681,7 @@ class Monitor {
       const cls = gp.util_pct > 85 ? 'hot' : gp.util_pct > 50 ? 'warm' : '';
       h.push(`<div class="mon"><h5>gpu${gp.index} · ${Math.round(gp.temp_c)}°c · ${Math.round(gp.power_w)}w</h5>
         <div class="big">${Math.round(gp.util_pct)}%</div>${this.gauge(gp.util_pct, cls)}
-        <div class="row2"><span>vram</span><span class="v">${gp.mem_used_gb.toFixed(1)}/${gp.mem_total_gb}G</span></div>
+        <div class="row2"><span>vram</span><span class="v">${gp.mem_used_gb.toFixed(1)}/${gp.mem_total_gb} GiB</span></div>
         ${this.gauge(100 * gp.mem_used_gb / gp.mem_total_gb)}
         ${this.spark(this.hist[key], 100, 'var(--cyan)')}</div>`);
     }
@@ -689,7 +689,7 @@ class Monitor {
       this.hist.cpu.push(s.cpu_pct);
       h.push(`<div class="mon"><h5>cpu · ram</h5>
         <div class="big">${Math.round(s.cpu_pct)}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
-        <div class="row2"><span>mem</span><span class="v">${(s.mem?.used_gb || 0).toFixed(1)}/${s.mem?.total_gb}G</span></div>
+        <div class="row2"><span>mem</span><span class="v">${(s.mem?.used_gb || 0).toFixed(1)}/${s.mem?.total_gb} GiB</span></div>
         ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}
         ${this.spark(this.hist.cpu, 100, 'var(--cyan)')}</div>`);
     }
@@ -704,7 +704,7 @@ class Monitor {
       <div class="row2"><span>disk w</span><span class="v">${fmb(s.disk?.w_mbs)}M/s</span></div>
       ${this.spark(this.hist.rx, Math.max(100, ...this.hist.rx), 'var(--accent)')}</div>`);
     const oc = (s.ollama || []).map(m =>
-      `<span class="oc">${esc(m.name.split(':')[0])} · ${m.vram_gb}G</span>`).join('') || '<span class="muted">idle</span>';
+      `<span class="oc">${esc(m.name.split(':')[0])} · ${m.vram_gb} GiB</span>`).join('') || '<span class="muted">idle</span>';
     h.push(`<div class="mon grow"><h5>ollama resident</h5><div>${oc}</div></div>`);
     this.box.innerHTML = h.join('');
   }
@@ -861,7 +861,7 @@ async function viewEditor(fid) {
       const it = el('div', 'pal-item');
       it.dataset.new = 'agent';
       it.dataset.model = m.name;
-      it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb}G</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
+      it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb} GiB</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
       pm.appendChild(it);
     }
     $('#pull-zone').innerHTML = `
@@ -1125,7 +1125,7 @@ async function viewEditor(fid) {
           <div><span>id</span><b>${esc(flow.id)}</b></div>
           <div><span>nodes</span><b>${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(' · ') || '0'}</b></div>
           <div><span>schedule</span><b>${flow.schedule ? esc(flow.schedule) : '—'}</b></div>
-          <div><span>vram</span><b>${flow.vram_gb ? flow.vram_gb + ' GB' : 'auto'}</b></div>
+          <div><span>vram</span><b>${flow.vram_gb ? flow.vram_gb + ' GiB' : 'auto'}</b></div>
           <div><span>on_fail</span><b>${esc(flow.on_fail || 'stop')}</b></div>
         </div>`;
       $('#pf-desc').oninput = () => { flow.description = $('#pf-desc').value; g.onChange(); };

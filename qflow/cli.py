@@ -391,7 +391,7 @@ def list_models():
     for m in r.json().get("models", []):
         gb = m["size"] / 1024**3
         det = m.get("details") or {}
-        t.add_row(m["name"], f"{gb:.1f}G", f"~{gb * cfg.vram_overhead:.1f}G",
+        t.add_row(m["name"], f"{gb:.1f} GiB", f"~{gb * cfg.vram_overhead:.1f} GiB",
                   det.get("family", ""), det.get("parameter_size", ""),
                   det.get("quantization_level", ""))
     console.print(t)
