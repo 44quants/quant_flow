@@ -37,6 +37,8 @@ def load() -> Config:
         cfg.vram_overhead = float(raw.get("vram_overhead", cfg.vram_overhead))
         if raw.get("flows_dir"):
             cfg.flows_dir = Path(raw["flows_dir"]).expanduser()
+        if raw.get("db_path"):
+            cfg.db_path = Path(raw["db_path"]).expanduser()
     return cfg
 
 

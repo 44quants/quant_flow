@@ -34,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, DB_PATH, RUNS_DIR, ensure_token, load, rotate_token
+from .config import CONF_DIR, DATA_DIR, RUNS_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import run_flow
@@ -47,8 +47,9 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 
 
 def _db() -> DB:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    return DB(DB_PATH)
+    cfg = load()
+    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
+    return DB(cfg.db_path)
 
 
 def _flows_dir() -> Path:

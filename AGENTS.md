@@ -33,7 +33,9 @@ workflow, spec reference, and the semantics that bite.
   machine specifics; `flows/` is gitignored on purpose, never commit one.
   `PUT /api/flows/<id>` accepts `{yaml}` or `{flow: <spec object>}` —
   the canvas posts the latter.
-- **Runs**: SQLite `~/.local/share/quantflow/qflow.db`; workspaces at
+- **Runs**: SQLite at `db_path` (default
+  `~/.local/share/quantflow/qflow.db`; this machine:
+  `/mnt/data/quant_flow/db/qflow.db`); workspaces at
   `runs/<id>/{logs,artifacts,status.json,trigger.json}`; SSE stream
   `GET /api/events`. Runs are QUEUED — `POST …/run` returns a `pending`
   run_id that becomes `running` when the single lane frees.
