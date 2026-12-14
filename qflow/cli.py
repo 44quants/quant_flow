@@ -34,7 +34,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import __version__, spec
-from .config import CONF_DIR, DATA_DIR, ensure_token, load, rotate_token
+from .config import CONF_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import run_flow
