@@ -4,3 +4,6 @@ __pycache__/
 *.egg-info/
 dist/
 qflow-run-*/
+# flows are user data — they live in ~/.local/share/quantflow/flows/ and
+# contain personal paths/scripts; NEVER commit them (see AGENTS.md)
+flows/

@@ -79,7 +79,8 @@ nodes:
 ```
 
 Flows live in `~/.local/share/quantflow/flows/` — copy YAML in/out,
-that's it.
+that's it. Flows are user data: they carry your paths, scripts and
+secrets names, so they stay out of the repo (`flows/` is gitignored).
 
 ## Keeping it running (production)
 

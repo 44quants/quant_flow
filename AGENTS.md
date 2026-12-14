@@ -26,8 +26,11 @@ workflow, spec reference, and the semantics that bite.
   per-hook keys.
 - **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
 - **Flows**: YAML in `~/.local/share/quantflow/flows/` — the single store,
-  generic per install. `PUT /api/flows/<id>` accepts `{yaml}` or
-  `{flow: <spec object>}` — the canvas posts the latter.
+  generic per install. **Flows are user data, not repo content** — they
+  contain personal paths, scripts, secrets names and machine specifics;
+  `flows/` is gitignored on purpose, never commit one. `PUT
+  /api/flows/<id>` accepts `{yaml}` or `{flow: <spec object>}` — the
+  canvas posts the latter.
 - **Runs**: SQLite `~/.local/share/quantflow/qflow.db`; workspaces at
   `runs/<id>/{logs,artifacts,status.json,trigger.json}`; SSE stream
   `GET /api/events`. Runs are QUEUED — `POST …/run` returns a `pending`
@@ -170,7 +173,8 @@ cron view. Deployment for real machines: systemd user unit in
   node_start/node_end/log/warn) — run views filter on it; without it a
   pending run's view absorbs a different run's node events. Global bus
   events (`queue`, `trigger_fire`, engine `warn`s) stay untagged.
-- `flows/defcon-fomo.yaml` is the faithful port of both bots' run.sh
+- `~/.local/share/quantflow/flows/defcon-fomo.yaml` (in the store, not the
+  repo) is the faithful port of both bots' run.sh
   (sweep → agent → wait-obs → normalize → sweep → publish.sh → git
   commit ×2 as fork branches — chain failures isolate like the original).
   **NEVER run it without explicit user approval** — it pushes FTP and
