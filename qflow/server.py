@@ -94,6 +94,16 @@ class Bus:
         if q in self._subs:
             self._subs.remove(q)
 
+    SHUTDOWN: dict = {"type": "__shutdown__"}
+
+    def close(self) -> None:
+        """Wake SSE subscribers so their request tasks end on shutdown."""
+        for q in list(self._subs):
+            try:
+                q.put_nowait(self.SHUTDOWN)
+            except asyncio.QueueFull:
+                pass
+
 
 class RunQueue:
     """Single-lane FIFO run queue — the GPU is serial, so runs are serial.
@@ -298,6 +308,7 @@ def create_app(cfg: Config) -> FastAPI:
     app = FastAPI(title="QuantFlow", version=__version__)
     db = DB(cfg.db_path)
     bus = Bus()
+    app.state.bus = bus
     q = RunQueue(cfg, db, bus)
     engine = trigmod.TriggerEngine(cfg.flows_dir, q.enqueue, bus.publish,
                                    cfg.conf_dir, cfg.runs_dir)
@@ -591,6 +602,8 @@ def create_app(cfg: Config) -> FastAPI:
             try:
                 while True:
                     ev = await q.get()
+                    if ev is Bus.SHUTDOWN:
+                        break
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
             except asyncio.CancelledError:
                 pass
@@ -866,6 +879,13 @@ def serve(cfg: Config) -> None:
     tok = ensure_token(cfg.conf_dir)
     print(f"QuantFlow → http://127.0.0.1:{cfg.port}")
     print(f"login → http://127.0.0.1:{cfg.port}/?token={tok}")
-    # open SSE connections hold the shutdown otherwise → zombie daemon
-    uvicorn.run(app, host="127.0.0.1", port=cfg.port, log_level="warning",
-                timeout_graceful_shutdown=3)
+    # open SSE connections hold the shutdown otherwise → zombie daemon;
+    # closing the bus lets their tasks end before the graceful timeout
+    class _Server(uvicorn.Server):
+        async def shutdown(self, sockets=None) -> None:
+            app.state.bus.close()
+            await super().shutdown(sockets)
+
+    _Server(uvicorn.Config(app, host="127.0.0.1", port=cfg.port,
+                           log_level="warning",
+                           timeout_graceful_shutdown=3)).run()
