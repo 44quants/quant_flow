@@ -214,22 +214,28 @@ async function viewFlows() {
   }
   // pointer-based drag reorder — PUTs the visible order on drop
   let drag = null;
-  const endDrag = () => {
+  const endDrag = (commit = true) => {
     if (!drag) return;
-    drag.ghost?.remove();
-    drag.card.classList.remove('drag-src');
-    if (drag.on) api.put('/api/flows/order',
-      { order: [...cards.children].map(c => c.dataset.flow) });
+    const d = drag;
     drag = null;
+    try { d.card.releasePointerCapture(d.pid); } catch {}
+    d.ghost?.remove();
+    d.card.classList.remove('drag-src');
+    if (!d.on) return;
+    if (commit) {
+      api.put('/api/flows/order',
+        { order: [...cards.children].map(c => c.dataset.flow) });
+    } else if (d.next?.parentElement === cards) {
+      cards.insertBefore(d.card, d.next);
+    } else {
+      cards.appendChild(d.card);
+    }
   };
-  cards.addEventListener('pointerdown', e => {
-    const card = e.target.closest('.fcard');
-    if (!card || e.target.closest('button, a')) return;
-    drag = { card, x0: e.clientX, y0: e.clientY, ghost: null, on: false };
-    try { card.setPointerCapture(e.pointerId); } catch {}
-  });
-  cards.addEventListener('pointermove', e => {
-    if (!drag) return;
+  const cancelDrag = () => endDrag(false);
+  const dropDrag = e => { if (e.pointerId === drag?.pid) endDrag(true); };
+  const cancelPointer = e => { if (e.pointerId === drag?.pid) cancelDrag(); };
+  const dragMove = e => {
+    if (!drag || e.pointerId !== drag.pid) return;
     if (!drag.on) {
       if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 7) return;
       drag.on = true;
@@ -253,9 +259,21 @@ async function viewFlows() {
     });
     if (before) cards.insertBefore(drag.card, before);
     else cards.appendChild(drag.card);
+  };
+  cards.addEventListener('pointerdown', e => {
+    const card = e.target.closest('.fcard');
+    if (drag || !card?.dataset.flow || e.button !== 0 || e.target.closest('button, a')) return;
+    drag = { card, pid: e.pointerId, next: card.nextElementSibling,
+      x0: e.clientX, y0: e.clientY, ghost: null, on: false };
+    try { card.setPointerCapture(e.pointerId); } catch {}
   });
-  cards.addEventListener('pointerup', endDrag);
-  cards.addEventListener('pointercancel', endDrag);
+  window.addEventListener('pointermove', dragMove);
+  window.addEventListener('pointerup', dropDrag);
+  window.addEventListener('pointercancel', cancelPointer);
+  window.addEventListener('blur', cancelDrag);
+  window.addEventListener('pagehide', cancelDrag);
+  const hideDrag = () => { if (document.hidden) cancelDrag(); };
+  document.addEventListener('visibilitychange', hideDrag);
   const paintLive = async () => {
     let live = {};
     try {
@@ -282,7 +300,16 @@ async function viewFlows() {
   };
   paintLive();
   const t = setInterval(paintLive, 4000);
-  return () => clearInterval(t);
+  return () => {
+    cancelDrag();
+    window.removeEventListener('pointermove', dragMove);
+    window.removeEventListener('pointerup', dropDrag);
+    window.removeEventListener('pointercancel', cancelPointer);
+    window.removeEventListener('blur', cancelDrag);
+    window.removeEventListener('pagehide', cancelDrag);
+    document.removeEventListener('visibilitychange', hideDrag);
+    clearInterval(t);
+  };
 }
 
 async function viewRuns() {
@@ -357,7 +384,7 @@ async function viewRun(id) {
   setNav('runs', `run <b>${esc(id)}</b>`);
   const page = $('#page');
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg>
-    <div class="mm-stack"><button id="follow-btn" class="follow" title="follow the running node — any pan/zoom breaks follow">
+    <div class="mm-stack"><button id="follow-btn" class="follow" title="follow the running node — pan/zoom or picking another node breaks follow">
       <svg viewBox="0 0 20 20" width="17" height="17"><circle cx="10" cy="10" r="5.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="10" r="1.9" fill="currentColor"/><path d="M10 1v2.6M10 16.4V19M1 10h2.6M16.4 10H19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
     </button><svg id="minimap"></svg></div></div>
     <div id="runlog"></div><div class="sysmon" id="monitor"></div></div>`;
@@ -372,11 +399,12 @@ async function viewRun(id) {
   });
   const mon = new Monitor($('#monitor'));
   mon.start();
-  // follow mode — Google-Maps-style: camera tracks the running node at a
-  // readable zoom (~GPU-tile size); any manual pan/zoom/minimap nav drops it
+  // follow mode — Google-Maps-style: camera + trace track the running node;
+  // manual pan/zoom/minimap nav or explicitly picking a node drops it
   let follow = false;
   const fbtn = $('#follow-btn');
   const syncFollow = () => fbtn.classList.toggle('on', follow);
+  const setFollow = on => { follow = on; syncFollow(); };
   const FOLLOW_S = 1.15;
   function track(nid) {
     const n = nid && g.nodes.get(nid);
@@ -395,9 +423,14 @@ async function viewRun(id) {
     };
     track._raf = requestAnimationFrame(step);
   }
-  fbtn.onclick = () => { follow = !follow; syncFollow(); if (follow) track(liveNid || focus); };
+  fbtn.onclick = () => {
+    if (follow) { setFollow(false); return; }
+    setFollow(true);
+    if (!runDone) showLive();
+    track(liveNid || focus);
+  };
   const g = new Graph($('#canvas'), { editable: false,
-    onUserView: () => { if (follow) { follow = false; syncFollow(); } },
+    onUserView: () => setFollow(false),
     onSelect: sel => sel?.type === 'node'
       ? (sel.id === pinned ? goLive() : pin(sel.id))   // re-click pinned node = back to live
       : goLive() });
@@ -408,6 +441,7 @@ async function viewRun(id) {
   // "live view" = !pinned && stick (following, parked at the bottom);
   // scrolling up drops out of live, scrolling to bottom or the eye resumes
   const offsets = {}, startedAt = {}, durOf = {};  // nid -> next line / start ms / final s
+  let logSeq = 0;
   let lastNodes = [], lastStatus = '', lastFinTs = ''; // latest node_results + run status
   const t0 = Date.now();
   const nidColors = {};
@@ -501,11 +535,12 @@ async function viewRun(id) {
 
   // incremental tail of the focused node's log — the file is the replay
   // buffer, so a late-joining page still sees the step's whole output
-  async function tail(nid) {
+  async function tail(nid, seq = logSeq) {
     nid = nid || focus;
     if (!nid) return;
     const off = offsets[nid] ?? 0;
     const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=${off}`);
+    if (seq !== logSeq || nid !== focus) return;
     const lines = r.lines ?? (r.log ? r.log.split('\n').slice(off) : null);
     if (lines && lines.length) {
       const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
@@ -520,10 +555,11 @@ async function viewRun(id) {
   // focused single-node view: clear the stream, show the node's whole log
   function showLog(nid) {
     focus = nid;
+    const seq = ++logSeq;
     backbuf.length = 0; offsets[nid] = 0;
     shell();
     pushLn('ev dim', '', `─── log: ${nid} ───`);
-    tail(nid);
+    tail(nid, seq);
     load();   // refresh header — status line says "watching nid"
   }
   // the merged "initial" stream — one event marker per node, like on entry
@@ -538,19 +574,25 @@ async function viewRun(id) {
       else if (n.status === 'skipped') feed('ev dim', n.node_id, '⊘ skipped', ts);
     }
   }
-  function pin(nid) { pinned = nid; showLog(nid); }
-  function goLive() {
-    if (!pinned && stick) return;
+  function pin(nid) {
+    pinned = nid;
+    setFollow(false);
+    showLog(nid);
+  }
+  function showLive() {
+    logSeq++;
     pinned = null; stick = true;
     g.sel = null; g.render();
-    if (liveNid) showLog(liveNid);      // jump to the running node's trace
-    else {
-      focus = null;
-      backbuf.length = 0;               // rebuild the initial per-node overview
-      seedsFrom(lastNodes);
-      if (runDone) feed('ev fin', '', `■ run ${lastStatus || 'done'}`, lastFinTs);
-      shell(); replay(); load();
-    }
+    if (liveNid) { showLog(liveNid); return; }  // jump to the running node's trace
+    focus = null;
+    backbuf.length = 0;               // rebuild the initial per-node overview
+    seedsFrom(lastNodes);
+    if (runDone) feed('ev fin', '', `■ run ${lastStatus || 'done'}`, lastFinTs);
+    shell(); replay(); load();
+  }
+  function goLive() {
+    if (!pinned && stick) return;
+    showLive();
   }
 
   async function load() {
@@ -585,8 +627,8 @@ async function viewRun(id) {
     runDone = done;
     // follow defaults on for live runs, off once finished — then re-centers
     // as the running node changes
-    if (!load.finit) { load.finit = true; follow = !done; syncFollow(); }
-    if (done && follow) { follow = false; syncFollow(); }
+    if (!load.finit) { load.finit = true; setFollow(!done); }
+    if (done && follow) setFollow(false);
     if (follow && runningNid) track(runningNid);
     runStart = Date.parse(d.run.created_at) || t0;
     runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
@@ -1477,7 +1519,7 @@ async function route() {
   if ((m = h.match(/#\/run\/([\w-]+)/))) return cleanup = await viewRun(m[1]);
   if (h === '#/runs') return cleanup = await viewRuns();
   if (h === '#/triggers' || h === '#/schedule') return viewTriggers();
-  return viewFlows();
+  return cleanup = await viewFlows();
 }
 
 function esc(s) {
