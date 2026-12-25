@@ -21,7 +21,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from ..spec import load
+from croniter import croniter
+
+from ..config import write_private
+from ..spec import find_flow, flow_files, load
 
 Enqueue = Callable  # (flow, trigger, payload) -> dict
 Emit = Callable[[dict], None]
@@ -29,22 +32,27 @@ Emit = Callable[[dict], None]
 MAX_HOOK_PAYLOAD = 64 * 1024
 
 
-def next_fire(schedule: str) -> str | None:
-    try:
-        from croniter import croniter
-        return croniter(schedule, datetime.now(timezone.utc)).get_next(datetime).isoformat()
-    except Exception:
-        return None
+def local_now() -> datetime:
+    """Naive local wall-clock time — the clock cron expressions are read in.
+
+    "0 7 * * *" means seven in the morning where the machine lives, exactly
+    like crontab. Naive on purpose: a fixed UTC offset would drift by an hour
+    for every fire on the far side of a DST change.
+    """
+    return datetime.now()
 
 
 def cron_preview(expr: str, n: int = 3) -> list[str]:
-    """Next n fire times — for the editor's live preview."""
+    """Next n fire times as ISO timestamps with the local UTC offset."""
     try:
-        from croniter import croniter
-        it = croniter(expr, datetime.now(timezone.utc))
-        return [it.get_next(datetime).isoformat() for _ in range(n)]
+        it = croniter(expr, local_now())
+        return [it.get_next(datetime).astimezone().isoformat() for _ in range(n)]
     except Exception:
         return []
+
+
+def next_fire(expr: str) -> str | None:
+    return (cron_preview(expr, 1) or [None])[0]
 
 
 def summarize(trig: dict) -> str:
@@ -108,13 +116,8 @@ class TriggerEngine:
             return {}
 
     def _save_hooks(self) -> None:
-        self.conf_dir.mkdir(parents=True, exist_ok=True)
-        f = self.conf_dir / "hooks.json"
-        f.write_text(json.dumps(self._hook_keys, indent=2))
-        try:
-            f.chmod(0o600)
-        except OSError:
-            pass
+        write_private(self.conf_dir / "hooks.json",
+                      json.dumps(self._hook_keys, indent=2))
 
     def hook_key(self, flow_id: str, name: str) -> str:
         """Stable per-(flow,hook) key — generated on demand, lives in hooks.json."""
@@ -157,15 +160,9 @@ class TriggerEngine:
     # ------------------------------------------------------------ poll loop
 
     def _tick(self) -> None:
-        try:
-            from croniter import croniter
-        except ImportError:
-            return
-        if not self.flows_dir.is_dir():
-            return
-        now = datetime.now(timezone.utc)
+        now = local_now()
         now_ts = time.time()
-        for f in sorted(self.flows_dir.glob("*.y*ml")):
+        for f in flow_files(self.flows_dir):
             r = load(f)
             if not r.flow or not r.flow.triggers:
                 continue
@@ -173,13 +170,19 @@ class TriggerEngine:
             for i, trig in enumerate(fl.triggers):
                 key = (fl.id, i)
                 if not self._ready(key, trig):
+                    # keep the clock moving: a cron coming back from disabled
+                    # or cooldown must not fire for what it slept through
+                    self._cron_arm[key] = now
+                    if not trig.get("enabled", True):
+                        self._file_sig.pop(key, None)
+                        self._file_pending.pop(key, None)
                     continue
                 if trig["kind"] == "cron":
-                    self._tick_cron(fl, i, trig, croniter, now)
+                    self._tick_cron(fl, i, trig, now)
                 elif trig["kind"] == "file":
                     self._tick_file(fl, i, trig, now_ts)
 
-    def _tick_cron(self, fl, idx: int, trig: dict, croniter, now) -> None:
+    def _tick_cron(self, fl, idx: int, trig: dict, now: datetime) -> None:
         key = (fl.id, idx)
         expr = trig.get("expr", "")
         last = self._cron_arm.get(key)
@@ -192,8 +195,9 @@ class TriggerEngine:
             return
         if due <= now:
             self._fire(fl, idx, trig, {"expr": expr})
-        # advance baseline every tick — a skipped/merged fire is skipped, not queued
-        self._cron_arm[key] = now
+        # advance baseline every tick — a skipped/merged fire is skipped, not
+        # queued. Never backwards: the repeated hour in autumn fires once.
+        self._cron_arm[key] = max(last, now)
 
     def _tick_file(self, fl, idx: int, trig: dict, now_ts: float) -> None:
         key = (fl.id, idx)
@@ -214,9 +218,12 @@ class TriggerEngine:
         if sig == self._file_pending.get(key, (None,))[0]:
             # signature stable — fire once it's been quiet for debounce_s
             if now_ts - self._file_pending[key][1] >= float(trig.get("debounce_s", 5)):
+                before = set(self._file_sig[key])
                 self._file_sig[key] = sig
                 self._file_pending.pop(key, None)
-                changed = [p for p, _ in sig][:20]
+                # what is new or touched, newest first — not every match
+                changed = [p for p, _ in sorted(set(sig) - before,
+                                                key=lambda m: -m[1])][:20]
                 self._fire(fl, idx, trig, {"files": changed})
         else:
             self._file_pending[key] = (sig, now_ts)
@@ -225,10 +232,10 @@ class TriggerEngine:
 
     def on_event(self, ev: dict) -> None:
         """Feed daemon events in — flow-event triggers react to run_done."""
-        if ev.get("type") != "run_done" or not self.flows_dir.is_dir():
+        if ev.get("type") != "run_done":
             return
         src_flow, status = ev.get("flow"), ev.get("status")
-        for f in sorted(self.flows_dir.glob("*.y*ml")):
+        for f in flow_files(self.flows_dir):
             r = load(f)
             if not r.flow or not r.flow.triggers:
                 continue
@@ -253,8 +260,7 @@ class TriggerEngine:
     def webhook(self, flow_id: str, name: str, key: str,
                 payload: dict) -> tuple[int, dict]:
         """POST /api/hooks/<flow>/<name>?key=… → (http_status, body)."""
-        from ..spec import find_flow
-        p = find_flow(flow_id, self.flows_dir)
+        p = find_flow(flow_id, self.flows_dir, paths=False)
         if not p:
             return 404, {"error": "flow not found"}
         r = load(p)
@@ -263,7 +269,8 @@ class TriggerEngine:
         fl = r.flow
         for i, trig in enumerate(fl.triggers):
             if trig["kind"] == "webhook" and trig.get("name") == name:
-                if not secrets.compare_digest(key or "", self.hook_key(flow_id, name)):
+                if not secrets.compare_digest((key or "").encode(),
+                                              self.hook_key(flow_id, name).encode()):
                     return 403, {"error": "bad hook key"}
                 if not trig.get("enabled", True):
                     return 409, {"error": "trigger disabled"}
@@ -281,9 +288,7 @@ class TriggerEngine:
     def table(self) -> list[dict]:
         """[{flow, idx, kind, summary, enabled, next/last fire, hook_url…}]."""
         out = []
-        if not self.flows_dir.is_dir():
-            return out
-        for f in sorted(self.flows_dir.glob("*.y*ml")):
+        for f in flow_files(self.flows_dir):
             r = load(f)
             if not r.flow:
                 continue

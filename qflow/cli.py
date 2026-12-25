@@ -19,6 +19,8 @@
     qflow export <id|file>        compile a flow to standalone bash
     qflow token                   print the daemon auth token + login URL
     qflow doctor                  check system deps (bwrap, opencode, ollama, GPU)
+    qflow prune --days 30         delete old runs (history, logs, artifacts)
+    qflow service install         run the daemon under systemd (user unit)
 """
 from __future__ import annotations
 
@@ -26,18 +28,22 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from . import __version__, spec
 from .config import CONF_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
-from .engine.executor import run_flow
+from .engine.executor import RunHandle, run_flow
 
 app = typer.Typer(help="QuantFlow · Local Agent Orchestration.", no_args_is_help=True)
 console = Console()
@@ -46,10 +52,20 @@ err_console = Console(stderr=True)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 
 
+def _version(on: bool) -> None:
+    if on:
+        print(f"quantflow {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(_: bool = typer.Option(False, "--version", callback=_version,
+                                 is_eager=True, help="show version and exit")) -> None:
+    """QuantFlow · Local Agent Orchestration."""
+
+
 def _db() -> DB:
-    cfg = load()
-    cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
-    return DB(cfg.db_path)
+    return DB(load().db_path)
 
 
 def _flows_dir() -> Path:
@@ -94,8 +110,7 @@ def validate(ref: str = typer.Argument(..., help="flow id or spec file path")):
 
 def _all_flow_files() -> list[Path]:
     """Every flow file in the store."""
-    d = _flows_dir()
-    return sorted(d.glob("*.y*ml")) if d.is_dir() else []
+    return spec.flow_files(_flows_dir())
 
 
 @app.command("list")
@@ -145,16 +160,28 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
                 tag = "timeout" if ev.get("timeout") else f"exit={ev.get('exit_code')}"
                 console.print(f"  [red]✗ {ev['node']}[/] {tag}")
         elif t == "log" and verbose:
-            console.print(f"    [dim]{ev['line']}[/]")
+            console.print(f"    [dim]{escape(ev['line'])}[/]")
         elif t == "warn":
-            err_console.print(f"  [yellow]warn[/] {ev['node']}: {ev['msg']}")
+            err_console.print(f"  [yellow]warn[/] {ev['node']}: {escape(ev['msg'])}")
         elif t == "run_done":
             if ev["status"] == "completed":
                 console.print(f"[green]run {ev['run_id']} → completed[/]")
             else:
-                err_console.print(f"[red]run {ev['run_id']} → failed[/] {ev.get('error', '')}")
+                err_console.print(f"[red]run {ev['run_id']} → {ev['status']}[/] {escape(ev.get('error') or '')}")
 
-    res = run_flow(flow, _db(), load().runs_dir, CONF_DIR, emit=emit)
+    # Ctrl+C = the kill-switch: reap the node, record the run as aborted.
+    # On a thread, because reaping waits and takes locks the main one may hold.
+    handle = RunHandle("")
+
+    def interrupt(*_: object) -> None:
+        err_console.print("[yellow]stopping…[/]")
+        threading.Thread(target=handle.request_stop, daemon=True).start()
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+
+    cfg = load()
+    res = run_flow(flow, _db(), cfg.runs_dir, CONF_DIR, emit=emit, handle=handle,
+                   ollama_url=cfg.ollama_url, overhead=cfg.vram_overhead)
     from .engine import notify
     notify.run_done(flow, res, CONF_DIR, emit)
     if res["status"] != "completed":
@@ -168,13 +195,21 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
     if not rows:
         console.print("[dim]no runs yet[/]")
         return
-    t = Table("run", "flow", "status", "trigger", "started", "finished", box=None)
+    t = Table("run", "flow", "status", "trigger", "started", "took", box=None)
     for r in rows:
         t.add_row(r["id"], r["flow_id"],
                   f"[{_status_color(r['status'])}]{r['status']}[/]",
                   r.get("trigger") or "manual",
-                  r["created_at"][:19], (r.get("finished_at") or "—")[:19])
+                  _local(r["created_at"]),
+                  _dur(r.get("started_at") or r["created_at"], r.get("finished_at")))
     console.print(t)
+
+
+def _local(iso: str | None) -> str:
+    """Stored UTC timestamp → 'YYYY-MM-DD HH:MM:SS' on this machine's clock."""
+    if not iso:
+        return "—"
+    return f"{datetime.fromisoformat(iso).astimezone():%Y-%m-%d %H:%M:%S}"
 
 
 def _dur(a: str | None, b: str | None) -> str:
@@ -182,7 +217,6 @@ def _dur(a: str | None, b: str | None) -> str:
     if not a or not b:
         return "—"
     try:
-        from datetime import datetime
         s = (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
     except ValueError:
         return "—"
@@ -203,10 +237,10 @@ def show(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"))
         raise typer.Exit(2)
     sc = _status_color(run["status"])
     console.print(f"run [bold]{run['id']}[/] · {run['flow_id']} · [{sc}]{run['status']}[/]"
-                  f" · {run['created_at'][:19]} → {(run.get('finished_at') or '…')[:19]}"
-                  f" · {_dur(run['created_at'], run.get('finished_at'))}")
+                  f" · {_local(run['created_at'])} → {_local(run.get('finished_at'))}"
+                  f" · {_dur(run.get('started_at') or run['created_at'], run.get('finished_at'))}")
     if run.get("error"):
-        err_console.print(f"  [red]{run['error']}[/]")
+        err_console.print(f"  [red]{escape(run['error'])}[/]")
     nodes = db.run_nodes(run["id"])
     if not nodes:
         console.print("[dim]no node results recorded[/]")
@@ -247,13 +281,59 @@ def logs(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"),
 
 
 @app.command()
-def serve(port: int = typer.Option(0, help="override config port (default 8400)")):
+def serve(port: int = typer.Option(0, help="override config port (default 8400)"),
+          open_: bool = typer.Option(False, "--open", help="open the UI in a browser")):
     """Run the daemon: engine + scheduler + REST + canvas UI."""
-    from .server import serve as _serve
+    from .server import port_busy, serve as _serve
     cfg = load()
     if port:
         cfg.port = port
-    _serve(cfg)
+    if port_busy(cfg.port):
+        err_console.print(f"[red]port {cfg.port} is taken[/] — a daemon already running? "
+                          "try `systemctl --user status qflow`, or pick --port")
+        raise typer.Exit(1)
+    _serve(cfg, open_browser=open_)
+
+
+@app.command()
+def service(action: str = typer.Argument("show", help="show | install | uninstall")):
+    """The daemon as a systemd user unit — survives crashes and reboots."""
+    from . import service as svc
+    if action == "show":
+        print(svc.unit_text(), end="")
+    elif action == "install":
+        try:
+            p = svc.install()
+        except (OSError, subprocess.CalledProcessError) as e:
+            err_console.print(f"[red]systemd refused[/] — {escape(str(e))}")
+            raise typer.Exit(1)
+        console.print(f"[green]✓[/] {p} — enabled and started")
+        console.print("  one more step, or it stops when you log out:  "
+                      "[bold]loginctl enable-linger[/]")
+    elif action == "uninstall":
+        console.print("[green]✓[/] removed" if svc.uninstall() else "[dim]not installed[/]")
+    else:
+        err_console.print("[red]show, install or uninstall[/]")
+        raise typer.Exit(2)
+
+
+@app.command()
+def prune(days: int = typer.Option(30, min=0, help="keep runs finished within N days"),
+          yes: bool = typer.Option(False, "--yes", "-y", help="really delete (default: dry run)")):
+    """Delete old finished runs — history rows, logs and artifacts."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    db, runs_dir = _db(), load().runs_dir
+    ids = db.finished_before(cutoff)
+    size = 0
+    for rid in ids:
+        d = runs_dir / rid
+        size += sum(f.lstat().st_size for f in d.rglob("*") if f.is_file())
+        if yes:
+            shutil.rmtree(d, ignore_errors=True)
+            db.delete_run(rid)
+    verb = "deleted" if yes else "would delete"
+    console.print(f"{verb} [bold]{len(ids)}[/] runs older than {days} days · {size / 2**20:.1f} MiB"
+                  + ("" if yes or not ids else "  [dim](add --yes)[/]"))
 
 
 @app.command()
@@ -334,7 +414,7 @@ def token(rotate: bool = typer.Option(False, "--rotate", help="generate a NEW to
 @app.command()
 def schedules():
     """Flows with a cron trigger and their next fire."""
-    from .engine.triggers import next_fire, summarize
+    from .engine.triggers import next_fire
     t = Table("flow", "cron", "next fire", box=None)
     found = False
     for f in _all_flow_files():
@@ -437,18 +517,41 @@ def pull(name: str = typer.Argument(..., help="model name, e.g. qwen3.5:4b")):
 
 
 @app.command()
-def new(fid: str = typer.Argument(..., help="flow id (slug)")):
-    """Scaffold a minimal flow in the user store."""
+def new(fid: str = typer.Argument(..., help="flow id (slug)"),
+        template: str = typer.Option("", "--template", "-t", help="start from a template — `qflow templates`")):
+    """Scaffold a flow in the user store."""
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", fid):
+        err_console.print("[red]bad id[/] — start with a letter, then letters, digits, - or _")
+        raise typer.Exit(2)
     d = _flows_dir()
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{fid}.yaml"
     if p.exists() or spec.find_flow(fid, d):
         err_console.print(f"[red]flow '{fid}' already exists[/]")
         raise typer.Exit(2)
+    if template:
+        src = spec.TEMPLATES / f"{template}.yaml"
+        if src not in spec.flow_files(spec.TEMPLATES):
+            err_console.print(f"[red]no template '{escape(template)}'[/] — see 'qflow templates'")
+            raise typer.Exit(2)
+        p.write_text(re.sub(r"\Aid: .*", f"id: {fid}", src.read_text()))
+        console.print(f"[green]✓[/] created {p} — 'qflow run {fid} -v'")
+        return
     p.write_text(f'id: {fid}\nname: {fid}\nnodes:\n'
                  '  - id: first-step\n    kind: script\n    run: "echo hello"\n'
                  'edges: []\n')
     console.print(f"[green]✓[/] created {p} — edit it, or 'qflow run {fid}'")
+
+
+@app.command()
+def templates():
+    """Starter flows — copy one with `qflow new <id> -t <template>`."""
+    t = Table("template", "what it shows", box=None)
+    for f in spec.flow_files(spec.TEMPLATES):
+        fl = spec.load(f).flow
+        if fl:
+            t.add_row(fl.id, fl.name)
+    console.print(t)
 
 
 @app.command()
@@ -495,7 +598,7 @@ def doctor(flow: str = typer.Option(None, "--flow", "-f",
                                   help="preflight what this flow id/path needs from a host")):
     """Check system dependencies; --flow also reports a flow's host requirements."""
     checks = [
-        ("bubblewrap (bwrap)", "bwrap", "sandbox — REQUIRED for M2 isolation"),
+        ("bubblewrap (bwrap)", "bwrap", "sandbox — without it nodes run UNSANDBOXED"),
         ("opencode", "opencode", "agent nodes"),
         ("ollama", "ollama", "model registry / agent backend"),
         ("nvidia-smi", "nvidia-smi", "VRAM auto-detect"),
@@ -554,7 +657,7 @@ def doctor(flow: str = typer.Option(None, "--flow", "-f",
                       f"flow {'needs work to run here' if miss else 'can run here'}")
 
 
-@app.command()
+@app.command(hidden=True)
 def version():
     """Show version."""
-    console.print(f"quantflow {__version__}")
+    print(f"quantflow {__version__}")

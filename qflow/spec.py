@@ -17,6 +17,8 @@ from typing import Any
 
 import yaml
 
+TEMPLATES = Path(__file__).parent / "templates"
+
 KINDS = {"script", "agent", "fork", "join", "notify"}
 VIRTUAL = {"start", "end"}  # terminal node ids allowed in edges only
 ON_FAIL = {"stop", "continue"}
@@ -393,15 +395,40 @@ def _norm_notify(raw: Any, fid: str, errors: list[str],
     return out
 
 
+_cache: dict[Path, tuple[tuple[int, int], SpecResult]] = {}
+
+
 def load(path: str | Path) -> SpecResult:
-    """Parse + validate a flow YAML. Always returns a SpecResult."""
+    """Parse + validate a flow YAML. Always returns a SpecResult.
+
+    Unchanged files come from a cache — the trigger engine re-reads the whole
+    store every tick and the UI on every visit. Treat results as read-only.
+    """
+    p = Path(path)
+    try:
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        hit = _cache.get(p)
+        if hit and hit[0] == sig:
+            return hit[1]
+        text = p.read_text()
+    except FileNotFoundError:
+        _cache.pop(p, None)
+        return SpecResult(None, [f"{p}: no such file"], [])
+    except (OSError, UnicodeDecodeError) as e:
+        return SpecResult(None, [f"{p}: unreadable — {e}"], [])
+    r = loads(text, p)
+    _cache[p] = (sig, r)
+    return r
+
+
+def loads(text: str, path: str | Path = "flow.yaml") -> SpecResult:
+    """Parse + validate YAML text. `path` only labels messages."""
     p = Path(path)
     errors: list[str] = []
     warnings: list[str] = []
-    if not p.exists():
-        return SpecResult(None, [f"{p}: no such file"], [])
     try:
-        raw = yaml.load(p.read_text(), Loader=_UniqueKeyLoader)
+        raw = yaml.load(text, Loader=_UniqueKeyLoader)
     except yaml.YAMLError as e:
         return SpecResult(None, [f"{p}: YAML error — {e}"], [])
     if not isinstance(raw, dict):
@@ -709,17 +736,29 @@ def load(path: str | Path) -> SpecResult:
     return SpecResult(flow if not errors else None, errors, warnings)
 
 
-def find_flow(ref: str, flows_dir: Path) -> Path | None:
-    """Resolve a flow reference: explicit path, or id/name inside flows_dir."""
-    p = Path(ref).expanduser()
-    if p.exists():
-        return p
+def flow_files(flows_dir: Path) -> list[Path]:
+    """Every spec in the store — dotfiles (editor swap, temp files) excluded."""
+    if not flows_dir.is_dir():
+        return []
+    return sorted(f for f in flows_dir.glob("*.y*ml")
+                  if not f.name.startswith(".") and f.is_file())
+
+
+def find_flow(ref: str, flows_dir: Path, *, paths: bool = True) -> Path | None:
+    """Resolve a flow reference: explicit path, or id/name inside flows_dir.
+
+    `paths=False` (HTTP) looks in the store only — otherwise an id that happens
+    to match something in the daemon's cwd would resolve to that instead.
+    """
+    if paths:
+        p = Path(ref).expanduser()
+        if p.is_file():
+            return p
     for cand in (flows_dir / f"{ref}.yaml", flows_dir / f"{ref}.yml"):
-        if cand.exists():
+        if cand.is_file():
             return cand
-    if flows_dir.is_dir():
-        for f in sorted(flows_dir.glob("*.y*ml")):
-            r = load(f)
-            if r.flow and (r.flow.id == ref or r.flow.name == ref):
-                return f
+    for f in flow_files(flows_dir):
+        r = load(f)
+        if r.flow and (r.flow.id == ref or r.flow.name == ref):
+            return f
     return None

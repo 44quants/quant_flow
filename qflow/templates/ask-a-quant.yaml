@@ -1,0 +1,38 @@
+id: ask-a-quant
+name: Ask a quant — local model in a script
+description: |-
+  Sends a prompt to ollama with plain curl. No agent, no framework: a local
+  model is an HTTP call.
+
+  Set MODEL to something from `qflow models`. The node needs `net: full`
+  because the sandbox has no network by default, not even localhost.
+nodes:
+  - id: question
+    kind: script
+    run: |-
+      echo "In two sentences: why is the sky dark at night?" | tee "$QFLOW_ARTIFACTS/prompt.txt"
+    x: 220
+    y: 140
+  - id: quant
+    kind: script
+    run: |-
+      MODEL=smollm2:135m
+      python3 - "$MODEL" "$QFLOW_RUN_DIR/artifacts/question/prompt.txt" <<'PY' |
+      import json, sys
+      print(json.dumps({"model": sys.argv[1], "prompt": open(sys.argv[2]).read(), "stream": False}))
+      PY
+      curl -fsS http://127.0.0.1:11434/api/generate -d @- |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["response"].strip())' |
+      tee "$QFLOW_ARTIFACTS/answer.txt"
+    timeout_min: 5
+    sandbox:
+      net: full
+    x: 500
+    y: 140
+edges:
+  - [start, question]
+  - [question, quant]
+  - [quant, end]
+layout:
+  start: {x: 100, y: 165}
+  end: {x: 780, y: 165}

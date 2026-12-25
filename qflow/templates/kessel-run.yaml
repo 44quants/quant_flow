@@ -1,0 +1,46 @@
+id: kessel-run
+name: Kessel run — parallel fork
+description: |-
+  Three chains race at the same time, a join waits for the slowest.
+
+  Parallel chains share the box, so with agent nodes their VRAM adds up:
+  the engine refuses to start a fork that would not fit.
+nodes:
+  - id: race
+    kind: fork
+    parallel: true
+    branches: [[falcon], [slave-one], [razor-crest]]
+    x: 180
+    y: 220
+  - id: falcon
+    kind: script
+    run: for p in 4 8 12; do echo "$p parsecs"; sleep 0.7; done; echo done
+    x: 480
+    y: 70
+  - id: slave-one
+    kind: script
+    run: for p in 4 8 12 16; do echo "$p parsecs"; sleep 0.8; done; echo done
+    x: 480
+    y: 190
+  - id: razor-crest
+    kind: script
+    run: for p in 4 8 12 16 20; do echo "$p parsecs"; sleep 0.9; done; echo done
+    x: 480
+    y: 310
+  - id: finish
+    kind: join
+    x: 740
+    y: 220
+  - id: podium
+    kind: script
+    run: echo "all three landed"
+    x: 1040
+    y: 190
+edges:
+  - [start, race]
+  - [race, finish]
+  - [finish, podium]
+  - [podium, end]
+layout:
+  start: {x: 80, y: 215}
+  end: {x: 1300, y: 215}

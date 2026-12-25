@@ -22,14 +22,17 @@ workdir/write/read binds (which come later in argv) win over masks;
 """
 from __future__ import annotations
 
+import atexit
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from ..config import CONF_DIR
 from ..spec import Node
 
-SANDBOX_PREFIX = "/qflow-tools"
+# under the tmpfs /tmp — `/` itself is read-only, bwrap could not create it
+SANDBOX_PREFIX = "/tmp/.qflow-tools"
 
 # masked inside every sandbox — a flow with net:full + ro / could otherwise
 # exfiltrate credentials. tmpfs mask for dirs, /dev/null mask for files.
@@ -56,20 +59,46 @@ def _agent_rw_dirs() -> list[Path]:
             home / ".cache/opencode", home / ".local/state/opencode"]
 
 
+_tools_dirs: dict[tuple[str, ...], Path] = {}
+
+
 def build_tools_dir(tools: list[str]) -> Path | None:
-    """A dir of symlinks to the allowed binaries (bound ro as the whole PATH)."""
-    td = Path(tempfile.mkdtemp(prefix="qflow-tools-"))
-    ok = False
-    for t in tools:
-        src = shutil.which(t)
-        if src:
+    """A dir of symlinks to the allowed binaries (bound ro as the whole PATH).
+
+    One dir per distinct tool set, reused across nodes and removed at exit.
+    """
+    found = {t: src for t in tools if (src := shutil.which(t))}
+    if not found:
+        return None
+    key = tuple(sorted(found))
+    td = _tools_dirs.get(key)
+    if td is None or not td.is_dir():
+        td = Path(tempfile.mkdtemp(prefix="qflow-tools-"))
+        atexit.register(shutil.rmtree, td, ignore_errors=True)
+        for t, src in found.items():
             (td / t).symlink_to(src)
-            ok = True
-    return td if ok else None
+        _tools_dirs[key] = td
+    return td
 
 
-def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str]) -> tuple[list[str], dict[str, str], bool]:
-    """Return (argv, env, sandboxed). Env is what the sandboxed process sees."""
+def tool_names(node: Node) -> list[str]:
+    """The node's PATH allowlist, launcher included. Empty = full host PATH."""
+    tools = list(node.sandbox.get("tools", []) or [])
+    launcher = "bash" if node.kind == "script" else "opencode"
+    if tools and launcher not in tools:
+        tools.append(launcher)
+    return tools
+
+
+def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str], *,
+         inline_env: bool = False,
+         tools_dir: Path | None = None) -> tuple[list[str], dict[str, str], bool]:
+    """Return (argv, env, sandboxed). Env is what the sandboxed process sees.
+
+    The environment is handed over by exec, never through argv: `env:` secrets
+    in `--setenv` would be world-readable in /proc/<pid>/cmdline. Only the bash
+    exporter asks for `inline_env`, where values are `$NAME` references.
+    """
     if node.sandbox.get("open") or not available():
         return cmd, env, False
 
@@ -79,7 +108,8 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str]) -> tupl
     inside_env = dict(env)
 
     args: list[str] = [
-        "bwrap",
+        # absolute: `tools:` narrows PATH before bwrap itself is looked up
+        "bwrap" if inline_env else (shutil.which("bwrap") or "bwrap"),
         "--die-with-parent",
         "--unshare-pid",
         "--new-session",
@@ -96,7 +126,7 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str]) -> tupl
     # credential masks — applied before rw binds so explicit workdir/write
     # paths still win (later mounts override earlier ones)
     shown = {str(Path(p).expanduser()) for p in sb.get("show", []) or []}
-    for d in HIDE_DIRS:
+    for d in (*HIDE_DIRS, str(CONF_DIR)):
         p = Path(d).expanduser()
         if p.exists() and str(p) not in shown:
             args += ["--tmpfs", str(p)]
@@ -114,18 +144,16 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str]) -> tupl
     for p in rw_paths:
         args += ["--bind", p, p]
 
-    tools = list(sb.get("tools", []) or [])
+    tools = tool_names(node)
     if tools:
-        launcher = "bash" if node.kind == "script" else "opencode"
-        if launcher not in tools:
-            tools.append(launcher)
-        td = build_tools_dir(tools)
+        td = tools_dir or build_tools_dir(tools)
         if td:
             args += ["--ro-bind", str(td), SANDBOX_PREFIX]
             inside_env["PATH"] = SANDBOX_PREFIX
 
-    args += ["--clearenv"]
-    for k, v in inside_env.items():
-        args += ["--setenv", k, v]
+    if inline_env:
+        args.append("--clearenv")
+        for k, v in inside_env.items():
+            args += ["--setenv", k, v]
     args += ["--chdir", cwd, "--"]
     return args + cmd, inside_env, True

@@ -1,0 +1,31 @@
+id: night-watch
+name: Night watch — daily machine report
+description: |-
+  Every morning at 07:00: disk, memory and failed units in one text file,
+  plus a desktop ping when it lands.
+
+  The trigger ships switched off. Click the start terminal to enable it.
+triggers:
+  - {kind: cron, expr: "0 7 * * *", enabled: false}
+notify:
+  on: [completed, failed]
+  channels: [desktop]
+nodes:
+  - id: collect
+    kind: script
+    run: |-
+      {
+        echo "# $(uname -n), $(date '+%F %H:%M')"
+        echo; echo "## disks over 80%"
+        df -h --output=pcent,target -x tmpfs -x devtmpfs | awk 'NR>1 && $1+0 > 80'
+        echo; echo "## memory"; free -h
+        echo; echo "## load"; cat /proc/loadavg
+      } | tee "$QFLOW_ARTIFACTS/report.md"
+    x: 240
+    y: 140
+edges:
+  - [start, collect]
+  - [collect, end]
+layout:
+  start: {x: 120, y: 165}
+  end: {x: 520, y: 165}

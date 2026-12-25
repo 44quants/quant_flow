@@ -16,31 +16,25 @@ from ..spec import Flow
 DEFAULT_OVERHEAD = 1.15
 
 
+def detect_gb() -> tuple[float, float] | None:
+    """(total, used) VRAM in GiB per nvidia-smi, all GPUs summed."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total,memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5)
+        rows = [[int(v) for v in line.split(",")]
+                for line in out.stdout.strip().splitlines()]
+    except Exception:
+        return None
+    if out.returncode != 0 or not rows:
+        return None
+    return sum(r[0] for r in rows) / 1024, sum(r[1] for r in rows) / 1024
+
+
 def detect_total_gb() -> float | None:
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5)
-        if out.returncode != 0:
-            return None
-        return sum(int(x.strip()) for x in out.stdout.strip().splitlines()
-                   if x.strip()) / 1024.0
-    except Exception:
-        return None
-
-
-def detect_used_gb() -> float | None:
-    """Actual VRAM in use right now, per nvidia-smi (all GPUs summed)."""
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5)
-        if out.returncode != 0:
-            return None
-        return sum(int(x.strip()) for x in out.stdout.strip().splitlines()
-                   if x.strip()) / 1024.0
-    except Exception:
-        return None
+    gb = detect_gb()
+    return gb[0] if gb else None
 
 
 def model_sizes(ollama_url: str) -> dict[str, float]:
@@ -58,7 +52,7 @@ def used_gb(ollama_url: str) -> float | None:
     try:
         r = httpx.get(f"{ollama_url.rstrip('/')}/api/ps", timeout=10)
         r.raise_for_status()
-        return sum(m.get("size", 0) for m in r.json().get("models", [])) / 1024**3
+        return sum(m.get("size_vram", 0) for m in r.json().get("models", [])) / 1024**3
     except Exception:
         return None
 
@@ -144,8 +138,13 @@ def fork_need_gb(flow: Flow, fork_id: str, sizes: dict[str, float],
 
 
 def free_gb(ollama_url: str) -> float | None:
-    """VRAM free right now = detected total − loaded ollama models."""
-    total, used = detect_total_gb(), used_gb(ollama_url)
-    if total is None or used is None:
+    """VRAM free right now — the pessimistic of two views.
+
+    nvidia-smi sees everything on the card (desktop, other runtimes);
+    `ollama ps` also counts a model that is still being loaded.
+    """
+    gb = detect_gb()
+    if gb is None:
         return None
-    return total - used
+    total, used = gb
+    return max(0.0, total - max(used, used_gb(ollama_url) or 0.0))

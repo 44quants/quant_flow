@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -131,13 +132,25 @@ def _ollama(url: str) -> list[dict]:
         return []
 
 
+_lock = threading.Lock()
+_last: dict[str, Any] = {}
+TTL = 1.0
+
+
 def sample(ollama_url: str) -> dict:
-    return {
-        "ts": time.time(),
-        "gpus": _nvidia(),
-        "cpu_pct": _cpu(),
-        "mem": _mem(),
-        "net": _net(),
-        "disk": _disk(),
-        "ollama": _ollama(ollama_url),
-    }
+    """Current reading. Rates are deltas against the previous sample, so
+    concurrent callers share one instead of slicing each other's window."""
+    global _last
+    with _lock:
+        if _last and time.time() - _last["ts"] < TTL:
+            return _last
+        _last = {
+            "gpus": _nvidia(),
+            "cpu_pct": _cpu(),
+            "mem": _mem(),
+            "net": _net(),
+            "disk": _disk(),
+            "ollama": _ollama(ollama_url),
+            "ts": time.time(),
+        }
+        return _last

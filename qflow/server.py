@@ -11,6 +11,7 @@ cookie) except the login page, /api/health, /api/login, static assets and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import os
@@ -31,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import __version__, spec
-from .config import Config, ensure_token
+from .config import Config, ensure_token, write_private
 from .db import DB
 from .engine.executor import RunHandle, run_flow, spec_snapshot
 from .engine import notify, triggers as trigmod, vram
@@ -81,12 +82,18 @@ class Bus:
         self._loop = loop
 
     def publish(self, ev: dict) -> None:
-        if self._loop:
-            for q in list(self._subs):
-                self._loop.call_soon_threadsafe(q.put_nowait, ev)
+        if self._loop and self._subs:
+            with contextlib.suppress(RuntimeError):   # loop closed mid-shutdown
+                self._loop.call_soon_threadsafe(self._deliver, ev)
+
+    def _deliver(self, ev: dict) -> None:
+        for q in list(self._subs):
+            if q.full():        # a stalled tab loses its oldest events, never
+                q.get_nowait()  # memory and never the newest state
+            q.put_nowait(ev)
 
     def subscribe(self) -> asyncio.Queue:
-        q: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        q: asyncio.Queue = asyncio.Queue(maxsize=2000)
         self._subs.append(q)
         return q
 
@@ -99,10 +106,9 @@ class Bus:
     def close(self) -> None:
         """Wake SSE subscribers so their request tasks end on shutdown."""
         for q in list(self._subs):
-            try:
-                q.put_nowait(self.SHUTDOWN)
-            except asyncio.QueueFull:
-                pass
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(self.SHUTDOWN)
 
 
 class RunQueue:
@@ -177,7 +183,7 @@ class RunQueue:
     def restore(self) -> None:
         """Re-queue pending rows after a daemon restart."""
         for row in self.db.list_pending():
-            p = spec.find_flow(row["flow_id"], self.cfg.flows_dir)
+            p = spec.find_flow(row["flow_id"], self.cfg.flows_dir, paths=False)
             r = spec.load(p) if p else None
             if not (r and r.flow):
                 self.db.finish_run(row["id"], "cancelled",
@@ -229,6 +235,14 @@ class RunQueue:
                                run_id=run_id, trigger=trigger, payload=payload,
                                enqueued=True)
                 notify.run_done(flow, res, self.cfg.conf_dir, emit)
+            except Exception as e:  # noqa: BLE001
+                # this thread is the only lane — if it dies, every later run
+                # queues forever. Fail the run, keep the lane.
+                err = f"engine error: {type(e).__name__}: {e}"
+                with contextlib.suppress(Exception):
+                    self.db.finish_run(run_id, "failed", err)
+                emit({"type": "run_done", "run_id": run_id, "flow": flow.id,
+                      "status": "failed", "error": err})
             finally:
                 with self._lock:
                     self.handles.pop(run_id, None)
@@ -286,13 +300,27 @@ def _safety_flags(f: spec.Flow) -> list[str]:
     return out
 
 
+def _thumb(f: spec.Flow) -> dict[str, Any]:
+    """Geometry for the card's mini-map: nodes + edges by index."""
+    ids = list(f.nodes)
+    pos = {nid: i for i, nid in enumerate(ids)}
+    links = [(a, b) for a, b in f.edges if a in pos and b in pos]
+    for n in f.nodes.values():
+        for chain in n.branches:
+            links += zip([n.id, *chain], chain)
+    return {"nodes": [[f.nodes[i].kind, f.nodes[i].x, f.nodes[i].y] for i in ids],
+            "edges": [[pos[a], pos[b]] for a, b in links if a in pos and b in pos]}
+
+
 def _flow_summary(path: Path) -> dict[str, Any]:
     r = spec.load(path)
     if not r.flow:
-        return {"file": path.name, "errors": r.errors}
+        return {"id": path.stem, "name": path.stem, "file": path.name,
+                "errors": r.errors}
     f = r.flow
     return {
         "id": f.id, "name": f.name, "file": path.name,
+        "description": f.description, "thumb": _thumb(f),
         "n_nodes": len(f.nodes), "schedule": f.schedule or None,
         "vram_gb": f.vram_gb, "errors": r.errors, "warnings": r.warnings,
         "kinds": sorted({n.kind for n in f.nodes.values()}),
@@ -305,7 +333,14 @@ def _flow_summary(path: Path) -> dict[str, Any]:
 
 
 def create_app(cfg: Config) -> FastAPI:
-    app = FastAPI(title="QuantFlow", version=__version__)
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await _start()
+        yield
+        # off the loop: reaping waits on the children
+        await asyncio.to_thread(_stop)
+
+    app = FastAPI(title="QuantFlow", version=__version__, lifespan=lifespan)
     db = DB(cfg.db_path)
     bus = Bus()
     app.state.bus = bus
@@ -315,6 +350,10 @@ def create_app(cfg: Config) -> FastAPI:
     q.on_event = engine.on_event
     token_file = cfg.conf_dir / "token"
     _token_cache = {"val": ensure_token(cfg.conf_dir), "mtime": -1}
+
+    def token_ok(tok: str) -> bool:
+        # bytes: compare_digest raises on non-ASCII str
+        return hmac.compare_digest(tok.encode(), current_token().encode())
 
     def current_token() -> str:
         # Re-read only when the file changed — `qflow token --rotate`
@@ -354,7 +393,7 @@ def create_app(cfg: Config) -> FastAPI:
                .removeprefix("Bearer ").strip()
                or req.cookies.get("qflow_token")
                or req.query_params.get("token"))
-        if not tok or not hmac.compare_digest(tok, current_token()):
+        if not tok or not token_ok(tok):
             if path.startswith("/api/") or req.method != "GET":
                 return JSONResponse({"detail": "unauthorized — run "
                                             "`qflow token` for the API token"}, 401)
@@ -363,16 +402,29 @@ def create_app(cfg: Config) -> FastAPI:
                 "/login" + (f"?{req.url.query}" if req.url.query else ""))
         return await call_next(req)
 
+    @app.middleware("http")
+    async def headers(req: Request, call_next):
+        resp = await call_next(req)
+        h = resp.headers
+        h["X-Content-Type-Options"] = "nosniff"
+        h["X-Frame-Options"] = "DENY"            # no clickjacking a ▶ run button
+        h["Referrer-Policy"] = "no-referrer"     # ?token= must not travel
+        # always revalidate (cheap 304s) — an upgraded daemon must never be
+        # driven by last week's cached JS
+        h.setdefault("Cache-Control", "no-cache")
+        return resp
+
     @app.get("/api/health")
     def health() -> dict:
         return {"ok": True, "version": __version__}
 
     @app.post("/api/login")
     def login(body: LoginBody):
-        if not hmac.compare_digest(body.token.strip(), current_token()):
+        if not token_ok(body.token.strip()):
             return JSONResponse({"ok": False}, 401)
         r = JSONResponse({"ok": True})
-        r.set_cookie("qflow_token", current_token(), httponly=True, samesite="strict")
+        r.set_cookie("qflow_token", current_token(), httponly=True,
+                     samesite="strict", max_age=365 * 86400)
         return r
 
     @app.get("/login", include_in_schema=False)
@@ -383,7 +435,6 @@ def create_app(cfg: Config) -> FastAPI:
     def me() -> dict:
         return {"ok": True, "version": __version__}
 
-    @app.on_event("startup")
     async def _start() -> None:
         bus.bind(asyncio.get_running_loop())
         swept = db.sweep_stale()
@@ -393,8 +444,7 @@ def create_app(cfg: Config) -> FastAPI:
         q.restore()
         engine.start()
 
-    @app.on_event("shutdown")
-    async def _stop() -> None:
+    def _stop() -> None:
         engine.stop()
         # reap in-flight runs — otherwise SIGTERM leaves executor threads
         # (and their bwrap/opencode children) as zombies burning GPU
@@ -411,19 +461,19 @@ def create_app(cfg: Config) -> FastAPI:
             return []
 
     def _all_flows() -> list[dict]:
-        if not cfg.flows_dir.is_dir():
-            return []
+        recent = db.recent_by_flow()
         # flows the user hasn't arranged keep "newest first" on top;
         # the saved arrangement follows
         saved = {fid: i for i, fid in enumerate(_read_order())}
-        items = [(f.stat().st_mtime, _flow_summary(f))
-                 for f in cfg.flows_dir.glob("*.y*ml")]
+        items = [(f.stat().st_mtime, s | {"recent": recent.get(s["id"], [])})
+                 for f in spec.flow_files(cfg.flows_dir)
+                 if (s := _flow_summary(f))]
         items.sort(key=lambda it: (1, saved[it[1]["id"]], "")
                    if it[1].get("id") in saved else (0, -it[0], it[1]["file"]))
         return [s for _, s in items]
 
     def _find_flow(fid: str) -> Path | None:
-        return spec.find_flow(fid, cfg.flows_dir)
+        return spec.find_flow(fid, cfg.flows_dir, paths=False)
 
     _MAX_SPEC = 512 * 1024  # flow specs are small; refuse blobs (memory bomb guard)
 
@@ -435,6 +485,16 @@ def create_app(cfg: Config) -> FastAPI:
     @app.get("/api/flows")
     def flows() -> dict:
         return {"flows": _all_flows()}
+
+    @app.get("/api/templates")
+    def templates() -> dict:
+        """Starter flows — full specs, ready to PUT under a new id."""
+        out = []
+        for f in spec.flow_files(spec.TEMPLATES):
+            s = _flow_summary(f)
+            out.append({"id": s["id"], "name": s["name"], "thumb": s.get("thumb"),
+                        "description": s.get("description", ""), "yaml": f.read_text()})
+        return {"templates": out}
 
     # declared before /api/flows/{fid} so "order" isn't captured as a flow id
     @app.put("/api/flows/order")
@@ -484,16 +544,19 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"error": "send {yaml} or {flow}"}, 400)
         if len(text) > _MAX_SPEC:
             return JSONResponse({"error": "spec too large"}, 413)
-        tmp = cfg.flows_dir / f".{fid}.tmp.yaml"
-        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(text)
-        r = spec.load(tmp)
-        if not r.ok:
-            tmp.unlink(missing_ok=True)
+        r = spec.loads(text, f"{fid}.yaml")
+        if not r.ok or not r.flow:
             return JSONResponse({"ok": False, "errors": r.errors,
                                  "warnings": r.warnings}, 422)
-        assert r.flow
-        target = cfg.flows_dir / f"{r.flow.id}.yaml"
+        # keep the file a flow already lives in (foo.yml, hand-named specs)
+        target = _find_flow(r.flow.id)
+        if target and r.flow.id != fid:
+            return JSONResponse({"ok": False, "errors": [
+                f"spec says id '{r.flow.id}', which is another existing flow"]}, 409)
+        target = target or cfg.flows_dir / f"{r.flow.id}.yaml"
+        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
+        tmp.write_text(text)
         tmp.replace(target)
         return {"ok": True, "flow": r.flow.id, "warnings": r.warnings}
 
@@ -501,12 +564,11 @@ def create_app(cfg: Config) -> FastAPI:
     def flow_delete(fid: str):
         if not _http_flow_ok(fid):
             return JSONResponse({"error": "invalid flow id"}, 400)
-        for f in cfg.flows_dir.glob("*.y*ml"):
-            r = spec.load(f)
-            if r.flow and r.flow.id == fid:
-                f.unlink()
-                return {"ok": True}
-        return JSONResponse({"error": "flow not found"}, 404)
+        p = _find_flow(fid)     # broken specs too — by file name
+        if not p:
+            return JSONResponse({"error": "flow not found"}, 404)
+        p.unlink()
+        return {"ok": True}
 
     @app.post("/api/flows/validate")
     def flow_validate(body: FlowBody):
@@ -515,11 +577,7 @@ def create_app(cfg: Config) -> FastAPI:
                 if body.flow is not None else (body.yaml or ""))
         if len(text) > _MAX_SPEC:
             return JSONResponse({"error": "spec too large"}, 413)
-        tmp = cfg.flows_dir / ".validate-tmp.yaml"
-        cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(text)
-        r = spec.load(tmp)
-        tmp.unlink(missing_ok=True)
+        r = spec.loads(text)
         return {"ok": r.ok, "errors": r.errors, "warnings": r.warnings}
 
     @app.post("/api/flows/{fid}/run")
@@ -561,10 +619,36 @@ def create_app(cfg: Config) -> FastAPI:
         out = {"run": run, "nodes": db.run_nodes(run_id),
                "active": run_id in q.handles,
                "queued": any(p["run_id"] == run_id for p in q.pending())}
-        sj = cfg.runs_dir / run_id / "status.json"
-        if sj.exists():
-            out["status"] = json.loads(sj.read_text())
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            out["status"] = json.loads(
+                (cfg.runs_dir / run_id / "status.json").read_text())
         return out
+
+    @app.get("/api/runs/{run_id}/artifacts")
+    def run_artifacts(run_id: str):
+        """What the run's nodes left behind — [{path, size}]."""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
+            return JSONResponse({"error": "invalid run id"}, 400)
+        root = cfg.runs_dir / run_id / "artifacts"
+        files = sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+        return {"files": [{"path": str(p.relative_to(root)), "size": p.stat().st_size}
+                          for p in files[:500]], "total": len(files)}
+
+    @app.get("/api/runs/{run_id}/artifacts/{path:path}")
+    def run_artifact(run_id: str, path: str):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
+            return JSONResponse({"error": "invalid run id"}, 400)
+        root = (cfg.runs_dir / run_id / "artifacts").resolve()
+        p = (root / path).resolve()     # follows links, then must still be inside
+        if not p.is_relative_to(root) or not p.is_file():
+            return JSONResponse({"error": "no such artifact"}, 404)
+        # node output is untrusted: always text or a download, never a page
+        # that could script against this origin
+        text = p.stat().st_size <= 2 * 2**20 and b"\0" not in p.read_bytes()[:4096]
+        return FileResponse(p, filename=p.name,
+                            media_type="text/plain; charset=utf-8" if text
+                            else "application/octet-stream",
+                            content_disposition_type="inline" if text else "attachment")
 
     @app.post("/api/runs/{run_id}/stop")
     def run_stop(run_id: str):
@@ -585,12 +669,12 @@ def create_app(cfg: Config) -> FastAPI:
         p = cfg.runs_dir / run_id / "logs" / f"{node_id}.log"
         if not p.exists():
             return JSONResponse({"error": "no such log"}, 404)
-        text = p.read_text()
-        lines = text.splitlines()
-        out = {"lines": lines[offset:], "total": len(lines)}
-        if not offset:
-            out["log"] = text  # full-text form for one-shot fetches
-        return out
+        # split on \n only: splitlines() also breaks on \r and form feeds, so
+        # progress bars would shift every later offset
+        lines = p.read_text(errors="replace").split("\n")
+        if lines and not lines[-1]:
+            lines.pop()
+        return {"lines": lines[offset:], "total": len(lines)}
 
     # ------------------------------------------------------------ SSE
 
@@ -600,8 +684,13 @@ def create_app(cfg: Config) -> FastAPI:
 
         async def gen():
             try:
+                yield ": hi\n\n"          # headers out now — onopen fires
                 while True:
-                    ev = await q.get()
+                    try:
+                        ev = await asyncio.wait_for(q.get(), 20)
+                    except TimeoutError:
+                        yield ": ping\n\n"   # finds dead peers, keeps proxies open
+                        continue
                     if ev is Bus.SHUTDOWN:
                         break
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
@@ -731,10 +820,9 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/vram")
     def vram_state() -> dict:
-        total = vram.detect_total_gb()
-        free = vram.free_gb(cfg.ollama_url)
-        return {"total_gb": total, "free_gb": free,
-                "used_real_gb": vram.detect_used_gb(),
+        total, used = vram.detect_gb() or (None, None)
+        return {"total_gb": total, "used_real_gb": used,
+                "free_gb": None if total is None else total - used,
                 "overhead": cfg.vram_overhead,
                 "sandbox": sandbox_available()}
 
@@ -818,12 +906,15 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"error": "name must be [A-Za-z_][A-Za-z0-9_]*"}, 400)
         f = _secrets_path()
         existing = notify.load_secrets(cfg.conf_dir)
+        if f.exists() and not existing and f.read_text().strip():
+            # unreadable TOML — rewriting it would wipe every other secret
+            return JSONResponse({"error": "secrets.toml doesn't parse — fix it by "
+                                          "hand first"}, 409)
         existing[body.name] = body.value
-        cfg.conf_dir.mkdir(parents=True, exist_ok=True)
-        esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
-        f.write_text("".join(f'{k} = "{esc(v)}"\n'
-                             for k, v in sorted(existing.items())))
-        f.chmod(0o600)
+        # a JSON string is a valid TOML basic string (DEL aside)
+        write_private(f, "".join(
+            f"{k} = {json.dumps(v, ensure_ascii=False)}\n".replace("\x7f", "\\u007f")
+            for k, v in sorted(existing.items())))
         return {"ok": True, "name": body.name}
 
     # ------------------------------------------------------------ agent manifest
@@ -838,7 +929,7 @@ def create_app(cfg: Config) -> FastAPI:
                 "GET /api/flows · GET/PUT/DELETE /api/flows/<id> · POST /api/flows/validate {yaml}",
                 "POST /api/flows/<id>/run — enqueues (pending → running); events stream on GET /api/events (SSE)",
                 "GET /api/runs · GET /api/runs/<id> · POST /api/runs/<id>/stop · POST /api/runs/<id>/cancel (pending only)",
-                "GET /api/runs/<id>/logs/<node>",
+                "GET /api/runs/<id>/logs/<node>?offset=N → {lines, total} · GET /api/runs/<id>/artifacts[/<path>]",
                 "GET /api/triggers — every flow trigger + next/last fire · POST /api/triggers/fire {flow, idx}",
                 "POST /api/hooks/<flow>/<name>?key=<hook_key> — webhook trigger entry point",
                 "GET /api/cron/preview?expr=… — next fire times",
@@ -872,13 +963,24 @@ def create_app(cfg: Config) -> FastAPI:
     return app
 
 
-def serve(cfg: Config) -> None:
+def port_busy(port: int) -> bool:
+    import socket
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def serve(cfg: Config, open_browser: bool = False) -> None:
     cfg.flows_dir.mkdir(parents=True, exist_ok=True)
     cfg.runs_dir.mkdir(parents=True, exist_ok=True)
     app = create_app(cfg)
-    tok = ensure_token(cfg.conf_dir)
+    login = f"http://127.0.0.1:{cfg.port}/?token={ensure_token(cfg.conf_dir)}"
     print(f"QuantFlow → http://127.0.0.1:{cfg.port}")
-    print(f"login → http://127.0.0.1:{cfg.port}/?token={tok}")
+    print(f"login → {login}", flush=True)
+    if open_browser:
+        import webbrowser
+        threading.Timer(0.8, webbrowser.open, (login,)).start()
+
     # open SSE connections hold the shutdown otherwise → zombie daemon;
     # closing the bus lets their tasks end before the graceful timeout
     class _Server(uvicorn.Server):

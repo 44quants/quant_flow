@@ -83,18 +83,6 @@ class RunHandle:
                 pass
 
 
-def _load_secrets(conf_dir: Path) -> dict[str, str]:
-    f = conf_dir / "secrets.toml"
-    if not f.exists():
-        return {}
-    try:
-        import tomllib as _t
-        raw = _t.loads(f.read_text())
-    except Exception:
-        return {}
-    return {k: str(v) for k, v in raw.items() if isinstance(v, (str, int, float))}
-
-
 def _node_cmd(node: Node) -> list[str]:
     if node.kind == "script":
         return ["bash", "-c", node.run]
@@ -178,7 +166,7 @@ class _Ctx:
             "run_id": run_id, "flow_id": flow.id, "status": "running",
             "nodes": {}, "started": time.time(),
         }
-        self.secrets = _load_secrets(conf_dir)
+        self.secrets = notify.load_secrets(conf_dir)
         self._emit_raw = emit
         self._lock = threading.Lock()
         self.run_failed = False
@@ -242,15 +230,18 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
 
     t0, code, timed_out = time.time(), -1, False
+    proc: subprocess.Popen | None = None
     try:
         with open(log_path, "w") as log:
-            log.write(f"$ {' '.join(shlex.quote(c) for c in argv)}\n")
+            # the node's own command, not the bwrap plumbing around it
+            log.write(f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
             log.write(f"# cwd={cwd} timeout={f'{node.timeout_min:g}m' if node.timeout_min else 'none'} sandboxed={sandboxed}\n\n")
             log.flush()
             proc = subprocess.Popen(
                 argv, cwd=cwd if not sandboxed else None, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, start_new_session=True,
+                errors="replace",  # binary output must not kill the reader
             )
             ctx.handle.register(nid, proc)
             assert proc.stdout is not None
@@ -284,6 +275,7 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
                 RunHandle._kill(proc)
                 proc.wait()
                 code = proc.returncode
+            proc.stdout.close()
             ctx.handle.unregister(nid)
     except FileNotFoundError as e:
         code = 127
@@ -293,6 +285,8 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
         code = -1
         with open(log_path, "a") as log:
             log.write(f"\nexecutor error: {e}\n")
+        if proc is not None and proc.poll() is None:
+            RunHandle._kill(proc)   # never leave an orphan holding the GPU
         ctx.handle.unregister(nid)
 
     dur = time.time() - t0

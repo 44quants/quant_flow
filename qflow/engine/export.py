@@ -1,14 +1,16 @@
 """Bash export — compile a flow spec to a standalone script.
 
-Best-effort parity with the engine: sequential levels, `&` + `wait` for
-parallel nodes/branches, `timeout -k` per node, on_fail semantics, bwrap
-sandboxing inlined when available. Missing vs the daemon: SSE, run DB,
-VRAM ledger, scheduler.
+Same execution model as the engine: nodes run one at a time; only a fork
+with declared `branches:` and `parallel: true` puts chains in the background.
+Honors timeouts and on_fail; bwrap sandboxing is inlined when available.
+Missing vs the daemon: SSE, run DB, VRAM gate, triggers.
 
     qflow export <flow> > flow.sh
 """
 from __future__ import annotations
 
+import json
+import re
 import shlex
 from pathlib import Path
 
@@ -21,6 +23,12 @@ def _q(a: str) -> str:
     if a.startswith("$"):
         return f'"{a}"'
     return shlex.quote(a)
+
+
+def _dq(text: str) -> str:
+    """Double-quote text literally, except our own $QFLOW_RUN_ID / $RUN_DIR."""
+    esc = re.sub(r'([\\"`$])', r"\\\1", text)
+    return '"' + re.sub(r"\\(\$(?:QFLOW_RUN_ID|RUN_DIR)\b)", r"\1", esc) + '"'
 
 
 def _cmd(node: Node) -> list[str]:
@@ -45,13 +53,15 @@ def _node_fn(node: Node, flow: Flow) -> str:
         # {flow}/{node}/{run_id} template vars get static values where known
         tctx = {"flow": flow.id, "flow_name": flow.name, "node": nid,
                 "run_id": "$QFLOW_RUN_ID", "status": "reached"}
-        msg = notify.render(node.message or "{flow} reached {node}",
-                            tctx).replace("'", "'\\''")
+        msg = notify.render(node.message or "{flow} reached {node}", tctx)
         body = {
-            "desktop": f"command -v notify-send >/dev/null && notify-send -a QuantFlow 'QuantFlow · {flow.id}' '{msg}' || echo \"[notify] {msg}\"",
-            "webhook": f"curl -fsS -X POST -H 'content-type: application/json' -d '{{\"node\":\"{nid}\",\"message\":\"{msg}\"}}' '{node.url}' || true",
+            "desktop": f"notify-send -a QuantFlow {_dq('QuantFlow · ' + flow.id)} {_dq(msg)}"
+                       f" 2>/dev/null || echo {_dq('[notify] ' + msg)}",
+            "webhook": "curl -fsS -X POST -H 'content-type: application/json' -d "
+                       + _dq(json.dumps({"node": nid, "message": msg}, ensure_ascii=False))
+                       + f" {shlex.quote(node.url)}",
             "command": notify.render(node.run, tctx),
-        }.get(node.channel, f"echo '[notify] {msg}'")
+        }.get(node.channel, f"echo {_dq('[notify] ' + msg)}")
         return f"""run_{_sh(nid)}() {{
   # {nid} — notify node ({node.channel}) — daemon-side in the engine, inlined here
   {body}
@@ -65,12 +75,18 @@ def _node_fn(node: Node, flow: Flow) -> str:
     }
     for name in node.sandbox.get("env", []) or []:
         env[name] = f"${name}"
-    argv, _, sandboxed = sandbox.wrap(cmd, node, Path("$RUN_DIR"), env)
+    tools = sandbox.tool_names(node)
+    tools_dir = f"$RUN_DIR/.tools/{nid}"
+    argv, _, sandboxed = sandbox.wrap(cmd, node, Path("$RUN_DIR"), env,
+                                      inline_env=True, tools_dir=Path(tools_dir))
     argv_s = " ".join(_q(a) for a in argv)
     timeout_s = int(node.timeout_min * 60)
     guards = ""
     for name in node.sandbox.get("env", []) or []:
         guards += f'  export {name}="${{{name}:?required env {name} — see secrets store}}"\n'
+    if tools and sandboxed:
+        guards += (f'  mkdir -p "{tools_dir}"; for t in {" ".join(map(shlex.quote, tools))}; '
+                   f'do p=$(command -v "$t") && ln -sf "$p" "{tools_dir}/$t"; done\n')
     produces = ""
     for rel in node.produces:
         if rel.startswith("$"):
@@ -79,92 +95,80 @@ def _node_fn(node: Node, flow: Flow) -> str:
             src = shlex.quote(rel)
         else:
             src = shlex.quote(f"{node.workdir}/{rel}" if node.workdir else rel)
-        produces += (f"\n  [ -e {src} ] && mkdir -p \"$RUN_DIR/artifacts/{nid}\" "
+        produces += (f"\n  [ -e {src} ] "
                      f"&& cp -r {src} \"$RUN_DIR/artifacts/{nid}/\" || true")
     sandbox_note = "bwrap" if sandboxed else "UNSANDBOXED (bwrap missing or open:true)"
     return f"""run_{_sh(nid)}() {{
   # {nid} — {node.kind} — {sandbox_note} — timeout {node.timeout_min}m
-{guards}  timeout -k 60 {timeout_s} {argv_s} > "$RUN_DIR/logs/{nid}.log" 2>&1{produces}
+{guards}  mkdir -p "$RUN_DIR/artifacts/{nid}"
+  timeout -k 60 {timeout_s} {argv_s} > "$RUN_DIR/logs/{nid}.log" 2>&1 || return $?{produces}
 }}"""
 
 
 def _sh(nid: str) -> str:
-    return nid.replace("-", "_")
+    # injective: ids may hold both '-' and '_', function names only '_'
+    return nid.replace("_", "__").replace("-", "_")
 
 
-def _call(nid: str, flow: Flow, chain: bool = False) -> str:
-    """Inline node invocation honoring on_fail (chain mode = 'return' on stop)."""
-    node = flow.nodes[nid]
+def _call(nid: str, flow: Flow, stop: str) -> str:
+    """Node invocation honoring on_fail — `stop` is what a hard failure does."""
     fn = f"run_{_sh(nid)}"
-    if node.on_fail == "continue":
+    if flow.nodes[nid].on_fail == "continue":
         return f'{fn} || echo "# {nid} failed (on_fail=continue)" >&2'
-    if chain:
-        return f"{fn} || return $?"
-    return f'{fn} || FLOW_FAILED=1'
+    return f"{fn} || {stop}"
 
 
 def _fork_bash(flow: Flow, fork: Node) -> str:
-    """Declared-branch fork → one `&`-spawned function per chain + wait."""
+    """Declared-branch fork → one subshell per chain. A failing chain aborts
+    only itself; the fork then fails as a whole, like in the engine."""
     chains = flow.resolve_branches(fork)
-    out = [f'echo "— {fork.id} (fork, {len(chains)} branches)"']
-    for i, chain in enumerate(chains):
-        calls = "; ".join(_call(c, flow, chain=True) for c in chain)
-        out.append(f"_br{i}() {{ {calls}; }}")
-        out.append(f"_br{i} & _brpid{i}=$!")
-    for i in range(len(chains)):
-        out.append(f"wait $_brpid{i}; [ $? -eq 0 ] || FLOW_FAILED=1")
+    how = "parallel" if fork.parallel else "sequential"
+    out = [f'echo "— {fork.id} (fork, {len(chains)} {how} chains)"; _bad=0']
+    for chain in chains:
+        calls = "; ".join(_call(c, flow, "exit $?") for c in chain)
+        out.append(f"( {calls} ) &" if fork.parallel else f"( {calls} ) || _bad=1")
+        if fork.parallel:
+            out.append('_pids="${_pids:-} $!"')
+    if fork.parallel:
+        out.append('for _p in $_pids; do wait "$_p" || _bad=1; done; _pids=')
+    out.append(f'[ "$_bad" -eq 0 ] || echo "# {fork.id} failed (on_fail=continue)" >&2'
+               if fork.on_fail == "continue" else
+               f'[ "$_bad" -eq 0 ] || flow_failed {fork.id}')
     return "\n".join(out)
 
 
 def to_bash(flow: Flow) -> str:
-    levels = flow.levels()
     declared_members = flow.branch_nodes()
     fns = ["# --- node functions "
            "----------------------------------------------------"]
-    body = [f'echo "=== flow {flow.id} — {flow.name} ==="']
+    body = [f"echo {_dq(f'=== flow {flow.id} — {flow.name} ===')}"]
 
     for n in flow.nodes.values():
-        if n.kind in ("fork", "join"):
-            continue
-        fns.append(_node_fn(n, flow))
+        if n.kind not in ("fork", "join"):
+            fns.append(_node_fn(n, flow))
 
-    for level in levels:
-        nids = [n for n in level if n not in declared_members]
-        if not nids:
-            continue
-        for n in nids:
-            node = flow.nodes[n]
-            if node.kind == "fork":
-                if node.branches:
-                    body.append(_fork_bash(flow, node))
-                else:
-                    body.append(f'echo "— {n} (fork)"')
-            elif node.kind == "join":
-                body.append(f'echo "— {n} (join)"')
-        exec_nodes = [n for n in nids if flow.nodes[n].kind not in ("fork", "join")]
-        if not exec_nodes:
-            continue
-        if len(exec_nodes) == 1:
-            body.append(_call(exec_nodes[0], flow))
-        else:
-            for n in exec_nodes:
-                body.append(f"run_{_sh(n)} & _pid_{_sh(n)}=$!")
-            for n in exec_nodes:
-                body.append(f"wait $_pid_{_sh(n)}; [ $? -eq 0 ] || "
-                            + ("true" if flow.nodes[n].on_fail == "continue"
-                               else "FLOW_FAILED=1"))
-        body.append('[ "$FLOW_FAILED" -eq 0 ] || { echo "=== flow FAILED ===" >&2; exit 1; }')
+    for level in flow.levels():
+        for nid in level:
+            node = flow.nodes[nid]
+            if nid in declared_members:
+                continue
+            if node.kind == "fork" and node.branches:
+                body.append(_fork_bash(flow, node))
+            elif node.kind in ("fork", "join"):
+                body.append(f'echo "— {nid} ({node.kind})"')
+            else:
+                body.append(_call(nid, flow, f"flow_failed {nid}"))
 
     body.append('echo; echo "=== flow completed ==="')
 
     header = f"""#!/usr/bin/env bash
-# QuantFlow export — {flow.name} ({flow.id})
+# QuantFlow export — {" ".join(flow.name.split())} ({flow.id})
 # generated by `qflow export` — best-effort standalone; no SSE/DB/scheduler.
 # Sandbox: bwrap wrapped when available (same profile as the engine).
 set -u
 export QFLOW_RUN_ID="export-$$"
 RUN_DIR="${{QFLOW_RUN_DIR:-$(pwd)/qflow-run-$(date +%Y%m%d-%H%M%S)}}"
 mkdir -p "$RUN_DIR/logs" "$RUN_DIR/artifacts"
-FLOW_FAILED=0
+flow_failed() {{ echo "=== flow FAILED at $1 — see $RUN_DIR/logs/$1.log ===" >&2; exit 1; }}
 """
     return header + "\n" + "\n\n".join(fns) + "\n\n" + "\n".join(body) + "\n"

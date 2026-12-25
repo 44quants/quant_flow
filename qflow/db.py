@@ -17,6 +17,8 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_NODE_END = ("done", "failed", "skipped", "aborted")
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
@@ -43,6 +45,9 @@ CREATE TABLE IF NOT EXISTS node_results (
     detail_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (run_id, node_id)
 );
+
+CREATE INDEX IF NOT EXISTS runs_by_time ON runs (created_at, id);
+CREATE INDEX IF NOT EXISTS runs_by_flow ON runs (flow_id, created_at);
 """
 
 
@@ -53,6 +58,9 @@ class DB:
         self._lock = threading.Lock()  # parallel branches share the conn
         self._c.row_factory = sqlite3.Row
         self._c.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL: no fsync per node event; a power cut can lose the last
+        # few rows, never corrupt the file
+        self._c.execute("PRAGMA synchronous=NORMAL")
         self._c.execute("PRAGMA foreign_keys=ON")
         self._c.executescript(_SCHEMA)
         # forward-migrate older run tables (created_at was the only timestamp)
@@ -157,6 +165,27 @@ class DB:
             rows = self._q(f"SELECT * FROM runs ORDER BY {order} LIMIT ?", (limit,))
         return [dict(r) for r in rows]
 
+    def recent_by_flow(self, n: int = 12) -> dict[str, list[dict]]:
+        """flow_id → its last n runs, oldest first — the cards' history strip."""
+        rows = self._q(
+            "SELECT id, flow_id, status, started_at, finished_at, created_at FROM ("
+            " SELECT *, ROW_NUMBER() OVER ("
+            "   PARTITION BY flow_id ORDER BY created_at DESC, id DESC) AS rn"
+            " FROM runs) WHERE rn <= ? ORDER BY created_at ASC, id ASC", (n,))
+        out: dict[str, list[dict]] = {}
+        for r in rows:
+            out.setdefault(r["flow_id"], []).append(dict(r))
+        return out
+
+    def finished_before(self, iso: str) -> list[str]:
+        """Ids of finished runs older than `iso` — prune candidates."""
+        return [r["id"] for r in self._q(
+            "SELECT id FROM runs WHERE finished_at IS NOT NULL AND finished_at < ?"
+            " AND status NOT IN ('running', 'pending') ORDER BY finished_at", (iso,))]
+
+    def delete_run(self, run_id: str) -> None:
+        self._x("DELETE FROM runs WHERE id = ?", (run_id,))  # node rows cascade
+
     # ------------------------------------------------------------ node results
 
     def node_status(self, run_id: str, node_id: str, status: str, **kw: Any) -> None:
@@ -169,7 +198,7 @@ class DB:
         if status == "running":
             sets.append("started_at = ?")
             args.append(_now())
-        if status in ("done", "failed", "skipped"):
+        if status in _NODE_END:
             sets.append("finished_at = ?")
             args.append(_now())
         for k in ("exit_code", "log_path"):
@@ -194,7 +223,7 @@ class DB:
                     node_id,
                     status,
                     _now() if status == "running" else None,
-                    _now() if status in ("done", "failed", "skipped") else None,
+                    _now() if status in _NODE_END else None,
                     kw.get("exit_code"),
                     kw.get("log_path", ""),
                     json.dumps(kw.get("detail", {}), ensure_ascii=False),
