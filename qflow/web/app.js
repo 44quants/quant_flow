@@ -204,6 +204,10 @@ function setNav(key, crumb) {
   document.title = `${crumb ? c.textContent.slice(1) : key} · QuantFlow`;
 }
 
+// 1:21:34, or 4:07 below an hour
+const elapsed = s => (s >= 3600 ? `${(s / 3600) | 0}:${String(((s / 60) | 0) % 60).padStart(2, '0')}` : `${(s / 60) | 0}`)
+  + `:${String(s % 60).padStart(2, '0')}`;
+
 async function refreshVram() {
   vramState = await api.get('/api/vram');
   const v = $('#vram');
@@ -222,6 +226,7 @@ async function viewFlows() {
   if (!authOk || stale()) return;
   const page = $('#page');
   page.innerHTML = `<div class="screen"><div class="page-head"><h1>Flows</h1>
+    ${flows.length > 9 ? `<input id="flowfind" type="search" placeholder="filter ${flows.length} flows…" aria-label="filter flows">` : ''}
     <button class="primary" id="newflow">+ new flow</button></div>
     <div class="flow-cards" id="cards"></div></div>`;
   const cards = $('#cards');
@@ -264,6 +269,14 @@ async function viewFlows() {
     };
     cards.appendChild(c);
   }
+  const find = $('#flowfind');
+  if (find) find.oninput = () => {
+    const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+    for (const f of flows) {
+      const text = `${f.id} ${f.name} ${f.description || ''} ${(f.kinds || []).join(' ')}`.toLowerCase();
+      cards.querySelector(`[data-flow="${CSS.escape(f.id)}"]`).hidden = !words.every(w => text.includes(w));
+    }
+  };
   // pointer-based drag reorder — PUTs the visible order on drop
   let drag = null;
   const endDrag = (commit = true) => {
@@ -401,7 +414,7 @@ async function viewRuns() {
     const qpos = (queue || []).find(x => x.run_id === r.id)?.position;
     const queued = r.status === 'pending';
     return `<tr class="${queued ? 'queued' : ''}">
-    <td><a href="#/run/${r.id}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
+    <td class="rname"><a href="#/run/${r.id}" title="${esc(r.flow_name || r.flow_id)}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
     <td><span class="st ${r.status}" title="${esc(r.error || '')}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
     <td class="trig">${esc(r.trigger || 'manual')}</td>
     <td class="rundur">${queued ? 'queued' : fmtDur(Math.max(0, (Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.started_at || r.created_at)))}</td>
@@ -738,7 +751,7 @@ async function viewRun(id) {
       ? `<span class="lh-subst ${d.run.status}">${d.run.status}</span>`
       : `<span class="lh-running"><i class="pdot"></i>${esc(d.run.status)}</span>`;
     hdr = `<div class="lh-top"><span class="lh-id"><b>${esc(fname)}</b></span>` +
-      `<span class="lh-right"><span class="lh-live-slot">${liveCtl()}</span><span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>${stopBtn}</span></div>` +
+      `<span class="lh-right"><span class="lh-live-slot">${liveCtl()}</span><span class="elapsed">${elapsed(el_)}</span>${stopBtn}</span></div>` +
       `<div class="lh-sub">${subSt}${cur ? ' · ' + cur : ''}</div>` +
       (d.run.error ? `<div class="lh-err">${esc(d.run.error)}</div>` : '');
     document.title = `${done ? { completed: '✓', failed: '✕' }[d.run.status] || '■' : '▶'} ${fname} · QuantFlow`;
@@ -767,7 +780,7 @@ async function viewRun(id) {
   document.addEventListener('keydown', onKey);
   const tick = setInterval(() => {
     const e = $('.loghdr .elapsed');
-    if (e && runStart) { const s = (((runEnd || Date.now()) - runStart) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; }
+    if (e && runStart) { const s = (((runEnd || Date.now()) - runStart) / 1000) | 0; e.textContent = elapsed(s); }
     if (focus) tail();
   }, 1500);
   // a log event says "there is more" — the file stays the source of truth

@@ -15,6 +15,8 @@ export class Graph {
     this.nodes = new Map();   // id -> {id,kind,x,y,w,h,props}
     this.edges = [];          // [{a,b}]
     this.view = { tx: 60, ty: 60, s: 1 };
+    // toolbars wrap and panels open after the first fit
+    new ResizeObserver(() => { if (this._fitted) this.fitView(); }).observe(svg);
     this.state = {};          // node_id -> run status (run view)
     this.decor = { start: [], end: [] };  // label chips on terminals
     this.sel = null;          // {type:'node'|'edge', ...}
@@ -221,11 +223,12 @@ export class Graph {
   fitView() {
     if (!this.nodes.size) return;
     const xs = [...this.nodes.values()].map(n => n.x), ys = [...this.nodes.values()].map(n => n.y);
-    const x0 = Math.min(...xs) - 60, y0 = Math.min(...ys) - 60;
+    const x0 = Math.min(...xs) - 110, y0 = Math.min(...ys) - 60;
     const x1 = Math.max(...xs.map((x, i) => x + [...this.nodes.values()][i].w)) + 60;
     const y1 = Math.max(...ys.map((y, i) => y + [...this.nodes.values()][i].h)) + 60;
     const r = this.svg.getBoundingClientRect();
     if (!r.width) return;
+    this._fitted = true;      // until someone pans or zooms, resizing fits again
     const s = Math.min(1.2, r.width / (x1 - x0), r.height / (y1 - y0));
     this.view = { s, tx: (r.width - (x1 - x0) * s) / 2 - x0 * s, ty: (r.height - (y1 - y0) * s) / 2 - y0 * s };
     this.render();
@@ -494,6 +497,7 @@ export class Graph {
         const r = mm.getBoundingClientRect(), cr = svg.getBoundingClientRect();
         const wx = this._mm.x0 + (ev.clientX - r.left) / this._mm.sc;
         const wy = this._mm.y0 + (ev.clientY - r.top) / this._mm.sc;
+        this._fitted = false;
         this.view.tx = cr.width / 2 - wx * this.view.s;
         this.view.ty = cr.height / 2 - wy * this.view.s;
         this.onUserView();
@@ -566,6 +570,7 @@ export class Graph {
       const r = this.svg.getBoundingClientRect();
       const wx = (mid.x - r.left - this.view.tx) / this.view.s;
       const wy = (mid.y - r.top - this.view.ty) / this.view.s;
+      this._fitted = false;
       this.view.s = ns;
       this.view.tx = mid.x - r.left - wx * ns;
       this.view.ty = mid.y - r.top - wy * ns;
@@ -574,6 +579,7 @@ export class Graph {
       return;
     }
     if (this._mode === 'pan') {
+      this._fitted = false;
       this.view.tx = this._pan.tx + ev.clientX - this._pan.x;
       this.view.ty = this._pan.ty + ev.clientY - this._pan.y;
       this.onUserView();
@@ -612,6 +618,7 @@ export class Graph {
     // proportional: a trackpad's tiny deltas zoom gently, a wheel notch by ~10%
     const dy = Math.max(-60, Math.min(60, ev.deltaMode === 1 ? ev.deltaY * 20 : ev.deltaY * (ev.ctrlKey ? 6 : 1)));
     const ns = Math.max(0.2, Math.min(2.5, this.view.s * Math.exp(-dy * 0.0018)));
+    this._fitted = false;
     this.view.s = ns;
     this.view.tx = ev.clientX - r.left - wx * ns;
     this.view.ty = ev.clientY - r.top - wy * ns;

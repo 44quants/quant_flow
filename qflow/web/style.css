@@ -689,3 +689,19 @@ pre.yaml { background: var(--bg2); border: 1px solid var(--line); border-radius:
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---- many flows, long names ---- */
+.flow-cards > .empty-state { grid-column: 1 / -1; }
+.fcard[hidden] { display: none; }
+.fcard h3 { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+#flowfind { flex: 0 1 260px; min-width: 0; margin: 0 10px 0 auto; }
+.rtable .rname { max-width: 400px; }
+.rtable .rname a { display: block; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 860px) {
+  .rtable .rname { max-width: 44vw; }
+  .rtable :is(th, td):is(:nth-child(3), :nth-child(5)) { display: none; }
+}
+@media (max-width: 520px) {
+  .rtable :is(th, td) { padding-left: 6px; padding-right: 6px; }
+  .rtable :is(th, td):nth-child(6) { display: none; }
+}
