@@ -108,8 +108,16 @@ let models = [];
 let vramState = {};
 
 // ---------------------------------------------------------------- SSE
+const streams = new Set();
+window.addEventListener('pagehide', () => streams.forEach(es => es.close()));
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
 function subscribe(onEv) {
+  // A reload leaves the old stream open for a while. Six of those are all the
+  // connections a browser allows per host, and then every request hangs.
   const es = new EventSource('/api/events');
+  const close = es.close.bind(es);
+  es.close = () => { streams.delete(es); close(); };
+  streams.add(es);
   es.onmessage = m => onEv(JSON.parse(m.data));
   es.onopen = () => setOnline(true);
   es.onerror = () => setOnline(false);   // EventSource retries by itself
