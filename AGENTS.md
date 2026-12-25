@@ -51,6 +51,9 @@ uv run qflow doctor --flow <id|file> # per-flow portability: tools/models/secret
 uv run qflow list                    # flows in the store (same set as UI)
 uv run qflow validate <id|file>      # accepts flow ids too
 uv run qflow new / edit / install / rm  # flow write ops on the store
+uv run qflow templates               # starter flows; `qflow new <id> -t <template>`
+uv run qflow prune --days 30         # dry run; --yes deletes finished runs + workspaces
+uv run qflow service show|install|uninstall   # systemd user unit
 uv run qflow run <id|file> -v        # foreground, streams node logs
 uv run qflow runs ; qflow show <id>  # history + per-node status/durations
 uv run qflow logs <run> <node> -n 50 # past-run node logs (ANSI-stripped)
@@ -75,6 +78,9 @@ curl -H "$H" :8400/api/flows              # list (all flows in the store)
 curl -H "$H" -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
 curl -H "$H" -X POST :8400/api/flows/<id>/run     # → {"run_id": ..., "position": n}
 curl -H "$H" :8400/api/runs | :8400/api/runs/<id> # status + per-node results
+curl -H "$H" :8400/api/runs/<id>/logs/<node>?offset=0   # {lines, total}
+curl -H "$H" :8400/api/runs/<id>/artifacts        # {files:[{path,size}]}; append /<path> to fetch one
+curl -H "$H" :8400/api/templates                  # starter flows with their YAML
 curl -H "$H" -X POST :8400/api/runs/<id>/stop     # running → aborted
 curl -H "$H" -X POST :8400/api/runs/<id>/cancel   # pending → cancelled
 curl -H "$H" :8400/api/triggers             # all triggers + next/last fire
@@ -140,7 +146,8 @@ VRAM: flow `vram_gb` budget (omit = auto-detect via nvidia-smi; must be
 validation Σ branch peaks ≤ budget; runtime free-check before concurrent
 levels; `on_vram: fail|warn`.
 
-Triggers & queue: the daemon evaluates `triggers:` (15s tick) and owns a
+Triggers & queue: the daemon evaluates `triggers:` (15s tick; cron runs on
+the machine's LOCAL time, DST-safe) and owns a
 global FIFO run queue — runs never overlap (GPU safety). Non-manual
 trigger fires dedup if the flow is already pending/running.
 `/api/triggers` lists all + next_fire; `/api/schedules` = back-compat
@@ -152,12 +159,20 @@ cron view. Deployment for real machines: systemd user unit in
 - keep it dependency-free: new JS libs / ORMs / frameworks need a reason —
   the canvas is vanilla SVG by design (React Flow = named escape hatch,
   isolated behind the graph.js model/renderer split).
+- front end: `ui.js` = kit (escaping, local time, palette, card art),
+  `graph.js` = canvas model + renderer, `app.js` = views. Views are async:
+  take `const stale = guard()` first and bail out after every await, or a
+  slow view paints over the next one. `g.render()` rebuilds the SVG
+  (coalesced per frame); pan/zoom only needs `g.renderView()`.
+- secrets reach nodes through the process environment, never argv — argv
+  is world-readable in /proc and used to land in the logs.
 - executor never silently swallows node failures — `on_fail` decides.
 - **GPU etiquette**: don't launch flows containing `agent` nodes without
   checking VRAM use — QuantSieve runs own the GPUs when active; the engine
   reads `ollama ps` free-VRAM but cross-tool races are possible.
 - verify: `uv run qflow validate <yaml>` + a `hello` run; canvas changes:
-  `node --check qflow/web/*.js`. Executor changes: `uv run python
+  `node --check qflow/web/*.js`. Backend changes: `uv run python
+  tests/test_core.py`. Executor changes: `uv run python
   tests/test_parallel.py` (parallel-fork suite — timing, isolation,
   kill-switch, VRAM gate, barrier, spec warnings).
 - `qflow/web/apple-touch-icon.png` is GENERATED from `logo.svg` (Omarchy

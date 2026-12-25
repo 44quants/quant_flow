@@ -32,7 +32,7 @@ login → http://127.0.0.1:8400/?token=0123abcd…
 ```
 
 **Open the `login →` URL in your browser. You're in.** That's the whole
-login story.
+login story. (`qflow serve --open` does it for you.)
 
 ### The token — what you need to know
 
@@ -52,7 +52,15 @@ anyone with it can create and run flows, so treat it like a password.
 
 ### Your first flow
 
-In the UI: **+ new flow** → drag a `script` node from the left palette →
+Fastest: **+ new flow**, pick a template, **▶ run**. Same thing in a shell:
+
+```bash
+uv run qflow templates                  # hello, kessel-run, night-watch, ask-a-quant
+uv run qflow new my-flow -t kessel-run
+uv run qflow run my-flow -v
+```
+
+From scratch: **+ new flow** → *Blank* → drag a `script` node from the left palette →
 wire `● start` → node → `◎ end` → set `run: echo hello` → **save** → **▶ run**.
 
 Want it to fire by itself? Click the **● start** circle — the trigger
@@ -68,7 +76,7 @@ id: hello
 name: Hello
 triggers:
   - kind: cron
-    expr: "0 7 * * *"     # daily at 07:00
+    expr: "0 7 * * *"     # daily at 07:00, this machine's local time
 notify:
   on: [completed, failed]
   channels: [desktop]
@@ -88,24 +96,24 @@ your paths, scripts and secrets names, so they stay out of the repo
 
 `qflow serve` owns **everything**: triggers, the run queue,
 notifications, the UI. If it's down, nothing fires — so run it under
-systemd. A ready unit ships in `deploy/qflow.service`:
+systemd:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp deploy/qflow.service ~/.config/systemd/user/
-# edit ExecStart: fix the project path + your uv path (`which uv`)
-systemctl --user daemon-reload
-systemctl --user enable --now qflow
+uv run qflow service show        # print the unit, change nothing
+uv run qflow service install     # write it for this checkout, enable, start
 loginctl enable-linger "$USER"   # REQUIRED — else it stops when you log out
 journalctl --user -u qflow -f    # logs
 ```
+
+(`deploy/qflow.service` is the same unit if you prefer to copy it by hand.)
 
 `enable-linger` is the step everyone forgets: without it the daemon
 dies at logout and overnight triggers silently never fire.
 
 **Another machine**: `git clone && uv sync && uv run qflow doctor &&
 uv run qflow serve`. Flows/secrets/token are per-machine
-(`~/.local/share/quantflow/`, `~/.config/quantflow/`) — move flows by
+(`~/.local/share/quantflow/`, `~/.config/quantflow/`, or wherever
+`XDG_DATA_HOME` / `XDG_CONFIG_HOME` point) — move flows by
 copying YAML files or `PUT /api/flows/<id>`. To see what a flow needs
 on a new host before running it: `qflow doctor --flow <id-or-path>` —
 scans the spec and reports missing tools, models, secrets, paths,
@@ -123,6 +131,12 @@ triggers and notify channels.
   `desktop`, `webhook`, `smtp`, `command`. `kind: notify` nodes ping
   mid-flow.
 
+## Keyboard
+
+`Ctrl K` jumps anywhere and runs any flow. `?` lists the rest: `g f` /
+`g r` / `g t` switch views; in the editor `Ctrl S` saves, `Ctrl Z` undoes,
+`L` tidies the layout, `F` fits it to the window.
+
 ## Troubleshooting
 
 | symptom | fix |
@@ -134,8 +148,12 @@ triggers and notify channels.
 | agent nodes fail / VRAM | `qflow doctor`; something else may hold the GPU (`ollama ps`) |
 | secrets | `~/.config/quantflow/secrets.toml` — flat `NAME = "value"` lines, chmod 600 (`deploy/secrets.toml.example`) |
 
-CLI mirror: `qflow list|validate|run|runs|show|logs|stop|cancel|token|
-triggers|schedules|models|pull|export|new|edit|install|rm|doctor`.
+CLI mirror: `qflow list|validate|run|runs|show|logs|stop|cancel|prune|
+token|triggers|schedules|models|pull|export|new|templates|edit|install|rm|
+service|doctor`. `Ctrl C` on a foreground `qflow run` is the kill-switch:
+the node's process tree dies and the run is recorded as aborted.
+Old runs pile up; `qflow prune --days 30` shows what would go, `--yes`
+deletes it.
 `qflow run` executes in-process (no queue/daemon coordination) — prefer
 the daemon for real work.
 

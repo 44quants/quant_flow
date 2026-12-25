@@ -1,7 +1,7 @@
 id: night-watch
 name: Night watch — daily machine report
 description: |-
-  Every morning at 07:00: disk, memory and failed units in one text file,
+  Every morning at 07:00: disk, memory and load in one text file,
   plus a desktop ping when it lands.
 
   The trigger ships switched off. Click the start terminal to enable it.

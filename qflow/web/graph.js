@@ -41,6 +41,9 @@ export class Graph {
   removeNode(id) {
     this.edges = this.edges.filter(e => e.a !== id && e.b !== id);
     this.nodes.delete(id);
+    for (const x of this.nodes.values())   // a chain can't keep a deleted step
+      if (x.props?.branches)
+        x.props.branches = x.props.branches.map(c => c.filter(i => i !== id)).filter(c => c.length);
     this.render(); this.onChange();
   }
   addEdge(a, b) {
@@ -53,7 +56,27 @@ export class Graph {
     this.edges = this.edges.filter(e => !(e.a === a && e.b === b));
     this.render(); this.onChange();
   }
-  setNodeState(id, st) { this.state[id] = st; this.render(); }
+  setNodeState(id, st) {
+    if (this.state[id] === st) return;
+    this.state[id] = st;
+    this.render();
+  }
+  // ids live in three places: the node map, edges, and fork `branches`
+  renameNode(from, to) {
+    const n = this.nodes.get(from);
+    if (!n || !to || from === to || this.nodes.has(to)) return false;
+    if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(to) || to === 'start' || to === 'end') return false;
+    n.id = to;
+    this.nodes = new Map([...this.nodes.values()].map(x => [x.id, x]));
+    for (const e of this.edges) { if (e.a === from) e.a = to; if (e.b === from) e.b = to; }
+    for (const x of this.nodes.values())
+      if (x.props?.branches)
+        x.props.branches = x.props.branches.map(c => c.map(i => i === from ? to : i));
+    if (from in this.state) { this.state[to] = this.state[from]; delete this.state[from]; }
+    if (this.sel?.id === from) this.sel.id = to;
+    this.render();
+    return true;
+  }
   clearState() { this.state = {}; this.render(); }
   // trigger/notify chips pinned to the start/end terminals — labels only,
   // the terminal itself stays the selectable/editing handle
@@ -128,7 +151,43 @@ export class Graph {
       ...(Object.keys(layout).length ? { layout } : {}),
     };
   }
+  // Columns by longest path from the start, rows ordered by their parents.
+  // Deep chains would become one endless line, so those keep the snake.
   autoLayout() {
+    const ids = [...this.nodes.keys()], col = {};
+    const real = this.edges.filter(e => this.nodes.has(e.a) && this.nodes.has(e.b));
+    for (const id of ids) col[id] = this.nodes.get(id).kind === 'start' ? 0 : 1;
+    for (let pass = 0, moved = true; moved && pass <= ids.length; pass++) {
+      moved = false;
+      for (const e of real) if (col[e.b] < col[e.a] + 1) { col[e.b] = col[e.a] + 1; moved = true; }
+    }
+    const last = Math.max(...Object.values(col));
+    const end = [...this.nodes.values()].find(n => n.kind === 'end');
+    if (end) col[end.id] = Math.max(col[end.id], ...ids.filter(i => i !== end.id).map(i => col[i] + 1));
+    if (last > 9) return this._snakeLayout();
+    const cols = [];
+    for (const id of ids) (cols[col[id]] ??= []).push(id);
+    const row = {};
+    let x = 60;
+    for (const c of cols) {
+      if (!c) continue;
+      const rank = id => {
+        const ps = real.filter(e => e.b === id && row[e.a] != null).map(e => row[e.a]);
+        return ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : 0;
+      };
+      const order = c.map(id => [id, rank(id)]).sort((a, b) => a[1] - b[1]);
+      const w = Math.max(...c.map(id => this.nodes.get(id).w));
+      order.forEach(([id], i) => {
+        const n = this.nodes.get(id);
+        row[id] = (i - (c.length - 1) / 2) * (NODE_H + 46);
+        n.x = x + (w - n.w) / 2;
+        n.y = 300 + row[id] - n.h / 2;
+      });
+      x += w + 78;
+    }
+    this.fitView();
+  }
+  _snakeLayout() {
     // Snake (boustrophedon): execution-order walk fills rows alternating
     // direction — compact block that fills the canvas. A node is placed only
     // after all its predecessors, preferring successors of the last-placed
@@ -166,6 +225,7 @@ export class Graph {
     const x1 = Math.max(...xs.map((x, i) => x + [...this.nodes.values()][i].w)) + 60;
     const y1 = Math.max(...ys.map((y, i) => y + [...this.nodes.values()][i].h)) + 60;
     const r = this.svg.getBoundingClientRect();
+    if (!r.width) return;
     const s = Math.min(1.2, r.width / (x1 - x0), r.height / (y1 - y0));
     this.view = { s, tx: (r.width - (x1 - x0) * s) / 2 - x0 * s, ty: (r.height - (y1 - y0) * s) / 2 - y0 * s };
     this.render();
@@ -238,12 +298,24 @@ export class Graph {
     this._tempG = document.createElementNS(NS, 'g');
     this._vp.append(this._edgeG, this._nodeG, this._tempG);
   }
+  // Any number of model changes in a frame cost one repaint.
   render() {
-    const NS = 'http://www.w3.org/2000/svg';
-    this._layoutPorts();
+    this._applyView();
+    this._raf ??= requestAnimationFrame(() => { this._raf = null; this._paint(); });
+  }
+  // Pan/zoom only moves the camera — two transforms, no DOM rebuild.
+  renderView() {
+    this._applyView();
+    this._vraf ??= requestAnimationFrame(() => { this._vraf = null; this._drawMinimap(); });
+  }
+  _applyView() {
     const { tx, ty, s } = this.view;
     this._vp.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
     this._bgl.setAttribute('transform', `translate(${tx},${ty}) scale(${s})`);
+  }
+  _paint() {
+    const NS = 'http://www.w3.org/2000/svg';
+    this._layoutPorts();
 
     // edges
     this._edgeG.innerHTML = '';
@@ -256,6 +328,7 @@ export class Graph {
       const stB = this.state[e.b];
       let cls = 'edge';
       if (e.v) cls += ' virtual';
+      else if (na.kind === 'fork' && na.props?.branches?.length) cls += ' implied';
       if (this.sel?.type === 'edge' && this.sel.a === e.a && this.sel.b === e.b) cls += ' hot';
       else if (stB === 'running') cls += ' active';
       else if (stB === 'done') cls += ' done';
@@ -304,10 +377,10 @@ export class Graph {
           <text class="fork-label${par ? ' par' : ''}" x="${n.w / 2}" y="${n.h + 14}" text-anchor="middle">${par ? '∥ ' : ''}${n.kind}${n.kind === 'fork' ? ' ▸▸▸' : ' ▸▸▮'}</text>` +
           (par ? '<title>parallel fork — branches run concurrently; VRAM need = Σ branch peaks</title>' : '');
       } else {
-        const title = (n.props?.name || n.id).slice(0, 30);
+        const title = clip(n.props?.name || n.id, 21);
         // the sub line: agent = model (wrapped to 2 lines at / : - _ boundaries),
         // script = first run line. Middle-truncate when even line 2 overflows.
-        const wrapSub = (s, max = 30) => {
+        const wrapSub = (s, max = 27) => {
           if (s.length <= max) return [s];
           const cut = Math.max(s.slice(0, max + 1).lastIndexOf('/'), s.slice(0, max + 1).lastIndexOf(':'),
             s.slice(0, max + 1).lastIndexOf('-'), s.slice(0, max + 1).lastIndexOf('_'));
@@ -322,9 +395,9 @@ export class Graph {
           subHtml = L.length === 1 ? `<text class="sub" x="10" y="62">${esc(L[0])}</text>`
             : `<text class="sub" x="10" y="58">${esc(L[0])}<tspan x="10" dy="11">${esc(L[1])}</tspan></text>`;
         } else if (n.kind === 'notify') {
-          subHtml = `<text class="sub" x="10" y="62">${esc((n.props?.message || n.props?.channel || 'notify').slice(0, 34))}</text>`;
+          subHtml = `<text class="sub" x="10" y="62">${esc(clip(n.props?.message || n.props?.channel || 'notify', 27))}</text>`;
         } else {
-          subHtml = `<text class="sub" x="10" y="62">${esc((n.props?.run || 'script').split('\n')[0].slice(0, 30))}</text>`;
+          subHtml = `<text class="sub" x="10" y="62">${esc(clip(firstLine(n.props?.run) || 'script', 27))}</text>`;
         }
         // header icon, right side: agent → robot head (3 "brain dots" pulse when
         // running); script → two gears (counter-spin when running). The animated
@@ -353,7 +426,7 @@ export class Graph {
         const hdr = n.kind === 'agent' ? '⟩ quant' : n.kind === 'notify' ? '◔ notify' : '≡ script';
         g.innerHTML = `
           <rect class="body" width="${n.w}" height="${n.h}" rx="10"/>
-          <rect width="${n.w}" height="26" rx="10" fill="#ffffff08"/>
+          <path class="hdrbar" d="M0 26V10A10 10 0 0 1 10 0H${n.w - 10}A10 10 0 0 1 ${n.w} 10V26Z"/>
           <text class="hdr" x="10" y="17">${hdr}</text>${icon}
           <text class="title" x="10" y="44">${esc(title)}</text>${subHtml}`;
       }
@@ -424,7 +497,7 @@ export class Graph {
         this.view.tx = cr.width / 2 - wx * this.view.s;
         this.view.ty = cr.height / 2 - wy * this.view.s;
         this.onUserView();
-        this.render();
+        this.renderView();
       };
       mm.addEventListener('pointerdown', ev => {
         ev.preventDefault();
@@ -497,14 +570,14 @@ export class Graph {
       this.view.tx = mid.x - r.left - wx * ns;
       this.view.ty = mid.y - r.top - wy * ns;
       this.onUserView();
-      this.render();
+      this.renderView();
       return;
     }
     if (this._mode === 'pan') {
       this.view.tx = this._pan.tx + ev.clientX - this._pan.x;
       this.view.ty = this._pan.ty + ev.clientY - this._pan.y;
       this.onUserView();
-      this.render();
+      this.renderView();
     } else if (this._mode === 'drag' && this._drag) {
       const p = this._evPos(ev);
       const nx = p.x - this._drag.dx, ny = p.y - this._drag.dy;
@@ -536,15 +609,23 @@ export class Graph {
     const r = this.svg.getBoundingClientRect();
     const wx = (ev.clientX - r.left - this.view.tx) / this.view.s;
     const wy = (ev.clientY - r.top - this.view.ty) / this.view.s;
-    const ns = Math.max(0.25, Math.min(2.5, this.view.s * (ev.deltaY > 0 ? 0.9 : 1.11)));
+    // proportional: a trackpad's tiny deltas zoom gently, a wheel notch by ~10%
+    const dy = Math.max(-60, Math.min(60, ev.deltaMode === 1 ? ev.deltaY * 20 : ev.deltaY * (ev.ctrlKey ? 6 : 1)));
+    const ns = Math.max(0.2, Math.min(2.5, this.view.s * Math.exp(-dy * 0.0018)));
     this.view.s = ns;
     this.view.tx = ev.clientX - r.left - wx * ns;
     this.view.ty = ev.clientY - r.top - wy * ns;
     this.onUserView();
-    this.render();
+    this.renderView();
   }
 }
 
+const clip = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
+// what a script does, not its preamble
+const firstLine = s => (s || '').split('\n').map(l => l.trim())
+  .find(l => l && !l.startsWith('#') && !/^set [-+]/.test(l) && l !== '{');
+
 function esc(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }

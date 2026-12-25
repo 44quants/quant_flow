@@ -1,19 +1,28 @@
 // QuantFlow SPA — router, flows, editor, live runs, schedule.
 import { Graph } from '/static/graph.js';
+import { esc, clock, stamp, ago, fmtDur, fmtSize, toast, palette, globalKeys, typing,
+         thumb, history as runStrip } from '/static/ui.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 let authOk = false, loginShown = false;
+const setOnline = on => document.body.classList.toggle('offline', !on);
 const api = {
+  // a dead daemon reads as empty data plus one banner, not as a broken page
   async get(p) {
-    const r = await fetch(p);
+    let r;
+    try { r = await fetch(p); } catch { setOnline(false); return {}; }
+    setOnline(true);
     if (r.status === 401) { showLogin(); return {}; }
-    return r.json();
+    return r.json().catch(() => ({}));
   },
   async send(p, method, body) {
-    const r = await fetch(p, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    let r;
+    try { r = await fetch(p, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }); }
+    catch { setOnline(false); return { status: 0, data: { error: 'daemon unreachable' } }; }
+    setOnline(true);
     if (r.status === 401) { showLogin(); return { status: 401, data: {} }; }
     return { status: r.status, data: await r.json().catch(() => ({})) };
   },
@@ -59,11 +68,40 @@ async function boot() {
   const me = await fetch('/api/me');
   if (me.status === 401) { showLogin(); return; }
   authOk = true;
-  models = (await api.get('/api/models')).models || [];
+  api.get('/api/models').then(r => { models = r.models || []; paletteRepaint?.(); });
   refreshVram();
-  setInterval(refreshVram, 15000);
-  window.addEventListener('hashchange', route);
+  if (!boot.once) {   // boot runs again after a mid-session re-login
+    boot.once = true;
+    setInterval(refreshVram, 15000);
+    window.addEventListener('hashchange', route);
+    globalKeys({ onPalette: () => palette(commands), go: h => location.hash = h });
+    $('#cmdk').onclick = () => palette(commands);
+  }
   route();
+}
+
+async function runFlow(id) {
+  const { data } = await api.post(`/api/flows/${id}/run`);
+  if (data.run_id) location.hash = `#/run/${data.run_id}`;
+  else askMsg({ title: 'could not start run', msg: (data.errors || [data.error || 'failed']).map(esc).join('<br>') });
+}
+
+async function commands() {
+  const [{ flows = [] }, { runs = [] }] = await Promise.all([api.get('/api/flows'), api.get('/api/runs?limit=8')]);
+  const to = h => () => { location.hash = h; };
+  return [
+    ...runs.filter(r => r.status === 'running').map(r =>
+      ({ icon: '●', label: `watch ${r.flow_name || r.flow_id}`, hint: 'running now', run: to(`#/run/${r.id}`) })),
+    // open before run: on a tie, a hasty enter must not launch anything
+    ...flows.map(f => ({ icon: '⟐', label: `open ${f.name || f.id}`, hint: f.id, run: to(`#/flow/${f.id}`) })),
+    ...flows.filter(f => !f.errors?.length).map(f => ({ icon: '▶', label: `run ${f.name || f.id}`, hint: f.id, run: () => runFlow(f.id) })),
+    { icon: '+', label: 'new flow', hint: '', run: () => newFlow() },
+    { icon: '≡', label: 'go to flows', hint: 'g f', run: to('#/flows') },
+    { icon: '≡', label: 'go to runs', hint: 'g r', run: to('#/runs') },
+    { icon: '≡', label: 'go to triggers', hint: 'g t', run: to('#/triggers') },
+    ...runs.filter(r => r.status !== 'running').map(r =>
+      ({ icon: '◦', label: `log ${r.flow_name || r.flow_id}`, hint: `${r.status} ${ago(r.finished_at || r.created_at)}`, run: to(`#/run/${r.id}`) })),
+  ];
 }
 
 let models = [];
@@ -73,6 +111,8 @@ let vramState = {};
 function subscribe(onEv) {
   const es = new EventSource('/api/events');
   es.onmessage = m => onEv(JSON.parse(m.data));
+  es.onopen = () => setOnline(true);
+  es.onerror = () => setOnline(false);   // EventSource retries by itself
   return es;
 }
 
@@ -86,7 +126,7 @@ function askConfirm({ title, msg, ok = 'confirm' }) {
       <button class="go danger" data-x="1">${esc(ok)}</button></div></div>`;
     document.body.appendChild(w);
     const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
-    const kd = e => { if (e.key === 'Escape') done(false); if (e.key === 'Enter') done(true); };
+    const kd = e => { if (e.key === 'Escape') done(false); if (e.key === 'Enter') { e.preventDefault(); done(true); } };
     document.addEventListener('keydown', kd);
     w.onclick = e => {
       if (e.target === w) return done(false);
@@ -109,7 +149,7 @@ function askMsg({ title = 'notice', msg }) {
   });
 }
 
-function askInput({ title, msg = '', ok = 'ok', placeholder = '', pattern = null, hint = '' }) {
+function askInput({ title, msg = '', ok = 'ok', placeholder = '', value = '', pattern = null, hint = '' }) {
   return new Promise(res => {
     const w = document.createElement('div');
     w.className = 'modal-wrap';
@@ -121,7 +161,7 @@ function askInput({ title, msg = '', ok = 'ok', placeholder = '', pattern = null
       <button class="go primary" data-x="1">${esc(ok)}</button></div></div>`;
     document.body.appendChild(w);
     const inp = w.querySelector('.m-in'), er = w.querySelector('.m-err');
-    inp.focus();
+    inp.value = value; inp.focus(); inp.select();
     const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
     const bad = t => { er.textContent = t; inp.classList.add('err'); };
     const submit = () => {
@@ -143,7 +183,6 @@ function askInput({ title, msg = '', ok = 'ok', placeholder = '', pattern = null
 // lightweight bash highlighter — escape first, then one-pass tokenize
 const BASH_TOK = /(#[^\n]*)|("(?:[^"\\\n]|\\[\s\S])*")|('[^'\n]*')|(\$\{[^}\n]*\}|\$\(|\$[A-Za-z_]\w*|\$[\d!@#?*\-])|\b(if|then|elif|else|fi|for|while|until|do|done|case|esac|in|function|select|time|coproc|echo|cd|exit|return|export|local|readonly|declare|typeset|set|unset|shift|trap|source|eval|exec|let|read|test|true|false|umask|alias|unalias)\b|(\b\d+(?:\.\d+)?\b)/g;
 const BASH_CLS = ['tk-cm', 'tk-st', 'tk-st', 'tk-vr', 'tk-kw', 'tk-nm'];
-const fmtDur = ms => { const s = Math.round(ms / 1000); return s >= 60 ? `${(s / 60) | 0}m${s % 60}s` : `${s}s`; };
 function hlBash(src) {
   return esc(src).replace(BASH_TOK, (m, ...g) => {
     const i = g.findIndex(x => x != null && x === m);
@@ -154,23 +193,25 @@ function hlBash(src) {
 function setNav(key, crumb) {
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === key));
   const c = $('#crumb'); if (c) c.innerHTML = crumb ? `<i>›</i>${crumb}` : '';
+  document.title = `${crumb ? c.textContent.slice(1) : key} · QuantFlow`;
 }
 
 async function refreshVram() {
   vramState = await api.get('/api/vram');
   const v = $('#vram');
-  if (!vramState.total_gb) { v.textContent = 'VRAM n/a'; return; }
+  if (!vramState.total_gb) { v.textContent = ''; return; }
   // prefer real hardware usage (nvidia-smi); fall back to the ollama estimate
   const used = vramState.used_real_gb ?? (vramState.total_gb - (vramState.free_gb ?? 0));
   const pct = Math.round(100 * used / vramState.total_gb);
-  v.innerHTML = `VRAM <b>${used.toFixed(0)}</b>/${vramState.total_gb.toFixed(0)} GB <span class="meter"><i style="width:${pct}%"></i></span>`;
+  v.innerHTML = `VRAM <b>${used.toFixed(0)}</b>/${vramState.total_gb.toFixed(0)} GiB <span class="meter"><i style="width:${pct}%"></i></span>`;
 }
 
 // ---------------------------------------------------------------- screens
 async function viewFlows() {
+  const stale = guard();
   setNav('flows');
-  const { flows } = await api.get('/api/flows');
-  if (!authOk) return;
+  const { flows = [] } = await api.get('/api/flows');
+  if (!authOk || stale()) return;
   const page = $('#page');
   page.innerHTML = `<div class="screen"><div class="page-head"><h1>Flows</h1>
     <button class="primary" id="newflow">+ new flow</button></div>
@@ -180,9 +221,10 @@ async function viewFlows() {
     cards.innerHTML = `<div class="fcard scard-empty empty-state">
       <img class="empty-mark" src="/static/logo.svg" alt="">
       <div class="empty-title">no flows yet</div>
-      <div class="meta">hit <b>+ new flow</b>, drag a node onto the canvas, wire it
-      between ● and ◎, save, run — or drop a YAML spec into
-      <code>~/.local/share/quantflow/flows/</code></div></div>`;
+      <div class="meta">A flow is a diagram that runs: scripts, local models, and the wires between them.
+      Start from a template and press run.</div>
+      <div class="row"><button class="primary" id="newflow2">pick a template</button></div></div>`;
+    $('#newflow2').onclick = newFlow;
   }
   for (const f of flows) {
     const c = el('div', 'fcard');
@@ -191,24 +233,26 @@ async function viewFlows() {
       ? f.triggers.map(t => `<span class="tg ${t.enabled ? '' : 'off'}">${TRIG_ICON[t.kind] || '•'} ${esc(t.summary)}</span>`).join('')
       : f.schedule ? `<span class="tg">◷ ${esc(f.schedule)}</span>` : '';
     c.innerHTML = `<h3>${esc(f.name || f.id)}</h3>
-      <div class="meta">${f.id} · ${f.n_nodes ?? '?'} nodes</div>
+      <div class="meta">${esc(f.id)}${f.n_nodes ? ` · ${f.n_nodes} node${f.n_nodes > 1 ? 's' : ''}` : ''}</div>
+      ${thumb(f.thumb)}
+      ${f.errors?.length ? '' : `<div class="hist-slot">${runStrip(f.recent)}</div>`}
       <div class="kinds">${(f.kinds || []).map(k => `<span>${k}</span>`).join('')}
         ${(f.safety || []).map(s => `<span class="safety ${s === 'secrets+net' || s === 'open' ? 'hot' : ''}">⚠ ${s}</span>`).join('')}</div>
-      ${f.errors?.length ? `<div class="err">${f.errors.length} error(s)</div>` : ''}
+      ${f.errors?.length ? `<div class="err" title="${esc(f.errors.join('\n'))}">✕ ${esc(f.errors[0])}</div>` : ''}
       <div class="live-slot"></div>
       <div class="row">
         <button class="go" data-act="edit">open</button>
         ${f.errors?.length ? '' : '<button class="go" data-act="run">▶ run</button>'}
-        <button class="go danger" data-act="del">delete</button>
+        <button class="quiet" data-act="del" aria-label="delete ${esc(f.id)}" title="delete">✕</button>
       </div>
       ${trigs ? `<div class="sched" title="${esc((f.triggers || []).map(t => t.summary).join(' · '))}">${trigs}</div>` : ''}`;
     c.onclick = async ev => {
       const act = ev.target.dataset?.act;
       if (act === 'edit') location.hash = `#/flow/${f.id}`;
-      if (act === 'run') { await api.post(`/api/flows/${f.id}/run`); location.hash = '#/runs'; }
+      if (act === 'run') runFlow(f.id);
       if (act === 'del' && await askConfirm({ title: 'delete flow?', ok: 'delete',
         msg: `Removes <b>${esc(f.id)}</b> and its yaml from the flow store. Runs history is kept.` })) {
-        await api.del(`/api/flows/${f.id}`); viewFlows(); }
+        await api.del(`/api/flows/${f.id}`); route(); }
     };
     cards.appendChild(c);
   }
@@ -287,17 +331,7 @@ async function viewFlows() {
         ? `<a class="live-run" href="#/run/${r.id}"><span class="pdot"></span>running · ${fmtDur(Date.now() - Date.parse(r.created_at))}</a>` : '';
     }
   };
-  $('#newflow').onclick = async () => {
-    const id = await askInput({ title: 'new flow', ok: 'create', placeholder: 'my-flow',
-      pattern: /^[a-zA-Z][a-zA-Z0-9_-]*$/, hint: 'slug: start with a letter, then letters, digits, - or _' });
-    if (!id) return;
-    const flow = { id, name: id,
-      nodes: [{ id: 'first-step', kind: 'script', run: 'echo hello — edit me', x: 200, y: 120 }],
-      edges: [['start', 'first-step'], ['first-step', 'end']] };
-    const r = await api.put(`/api/flows/${id}`, { flow });
-    if (r.data.ok) location.hash = `#/flow/${id}`;
-    else askMsg({ title: 'could not create flow', msg: esc((r.data.errors || ['save failed']).join('<br>')) });
-  };
+  $('#newflow').onclick = newFlow;
   paintLive();
   const t = setInterval(paintLive, 4000);
   return () => {
@@ -312,7 +346,38 @@ async function viewFlows() {
   };
 }
 
+// blank or template → id → editor
+async function newFlow() {
+  const [{ templates = [] }, { flows = [] }] = await Promise.all([api.get('/api/templates'), api.get('/api/flows')]);
+  const taken = new Set(flows.map(f => f.id));
+  const free = base => { let id = base, n = 2; while (taken.has(id)) id = `${base}-${n++}`; return id; };
+  const pick = await new Promise(res => {
+    const w = el('div', 'modal-wrap', `<div class="modal wide"><h4>new flow</h4><div class="tpl-grid">
+      ${[{ id: '', name: 'Blank', description: 'One script node between start and end.', thumb: { nodes: [['script', 0, 0]], edges: [] } }, ...templates].map((t, i) => `
+        <button class="tpl" data-i="${i}">${thumb(t.thumb, 220, 48)}<b>${esc(t.name)}</b><span>${esc(t.description.split('\n\n')[0])}</span></button>`).join('')}
+      </div></div>`);
+    document.body.appendChild(w);
+    const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
+    const kd = e => { if (e.key === 'Escape') done(null); };
+    document.addEventListener('keydown', kd);
+    w.onclick = e => { if (e.target === w) return done(null); const b = e.target.closest('.tpl'); if (b) done(+b.dataset.i ? templates[b.dataset.i - 1] : {}); };
+    w.querySelector('.tpl').focus();
+  });
+  if (!pick) return;
+  const id = await askInput({ title: pick.name || 'new flow', ok: 'create', value: free(pick.id || 'my-flow'),
+    pattern: /^[a-zA-Z][a-zA-Z0-9_-]*$/, hint: 'start with a letter, then letters, digits, - or _' });
+  if (!id) return;
+  if (taken.has(id)) { askMsg({ title: 'name taken', msg: `There is already a flow called <b>${esc(id)}</b>.` }); return; }
+  const body = pick.yaml ? { yaml: pick.yaml.replace(/^id: .*/, `id: ${id}`) } : { flow: { id, name: id,
+    nodes: [{ id: 'first-step', kind: 'script', run: 'echo hello', x: 200, y: 120 }],
+    edges: [['start', 'first-step'], ['first-step', 'end']] } };
+  const r = await api.put(`/api/flows/${id}`, body);
+  if (r.data.ok) location.hash = `#/flow/${id}`;
+  else askMsg({ title: 'could not create flow', msg: (r.data.errors || [r.data.error || 'save failed']).map(esc).join('<br>') });
+}
+
 async function viewRuns() {
+  const stale = guard();
   setNav('runs');
   const page = $('#page');
   page.innerHTML = `<div class="screen"><h1>Runs</h1><div id="rwrap"></div></div>`;
@@ -329,11 +394,11 @@ async function viewRuns() {
     const queued = r.status === 'pending';
     return `<tr class="${queued ? 'queued' : ''}">
     <td><a href="#/run/${r.id}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
-    <td><span class="st ${r.status}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
+    <td><span class="st ${r.status}" title="${esc(r.error || '')}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
     <td class="trig">${esc(r.trigger || 'manual')}</td>
     <td class="rundur">${queued ? 'queued' : fmtDur(Math.max(0, (Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.started_at || r.created_at)))}</td>
-    <td>${(r.started_at || r.created_at).slice(0, 19).replace('T', ' ')}</td>
-    <td>${(r.finished_at || '—').slice(0, 19).replace('T', ' ')}</td>
+    <td>${stamp(r.started_at || r.created_at)}</td>
+    <td title="${stamp(r.finished_at)}">${r.finished_at ? ago(r.finished_at) : '—'}</td>
     <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>`
         : queued ? `<button class="go" data-cancel="${r.id}">✕ cancel</button>` : ''}</td>
   </tr>`;
@@ -343,11 +408,16 @@ async function viewRuns() {
     const sorted = sort.k !== 'created';
     const url = `/api/runs?limit=${sorted ? 500 : 50}` +
       (sorted ? `&sort=${SORTS[sort.k]}&dir=${sort.d}` : '');
-    const { runs, active, queue, has_more } = await api.get(url);
-    if (!authOk) return;
+    const { runs, active = [], queue, has_more } = await api.get(url);
+    if (!authOk || stale() || !runs) return;
     firstPage = runs; hasMore = older.length ? olderHasMore : (!!has_more && !sorted);
     const w = $('#rwrap');
-    if (!runs.length && !older.length) { w.innerHTML = '<p class="muted">no runs yet</p>'; return; }
+    if (!runs.length && !older.length) {
+      w.innerHTML = `<div class="fcard scard-empty empty-state"><img class="empty-mark" src="/static/logo.svg" alt="">
+        <div class="empty-title">nothing has run yet</div>
+        <div class="meta">Open <a href="#/flows">Flows</a> and press ▶ run. Every run keeps its logs and artifacts here.</div></div>`;
+      return;
+    }
     w.innerHTML = `<table class="rtable"><tr>${th('run', 'run')}${th('status', 'status')}${th('trigger', 'trigger')}${th('time', 'time')}${th('started', 'started')}${th('finished', 'finished')}<th></th></tr>
       ${runs.concat(older).map(r => rowHtml(r, active, queue)).join('')}
       ${hasMore ? `<tr><td colspan="7" class="more-cell"><button class="go" id="load-more">▾ load older runs</button></td></tr>` : ''}</table>`;
@@ -375,12 +445,15 @@ async function viewRuns() {
     });
   };
   await paint();
-  const es = subscribe(ev => { if (ev.type?.startsWith('run_') || ev.type === 'node_end' || ev.type === 'queue' || ev.type === 'trigger_fire') paint(); });
+  if (stale()) return;
+  const soon = debounce(paint, 120);   // run_done + queue arrive back to back
+  const es = subscribe(ev => { if (ev.type?.startsWith('run_') || ev.type === 'queue' || ev.type === 'trigger_fire') soon(); });
   const tick = setInterval(paint, 5000);  // running rows: the time column ticks
   return () => { es.close(); clearInterval(tick); };
 }
 
 async function viewRun(id) {
+  const stale = guard();
   setNav('runs', `run <b>${esc(id)}</b>`);
   const page = $('#page');
   page.innerHTML = `<div id="runview"><div id="canvas-wrap"><svg id="canvas"></svg>
@@ -388,9 +461,11 @@ async function viewRun(id) {
       <svg viewBox="0 0 20 20" width="17" height="17"><circle cx="10" cy="10" r="5.6" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="10" r="1.9" fill="currentColor"/><path d="M10 1v2.6M10 16.4V19M1 10h2.6M16.4 10H19" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
     </button><svg id="minimap"></svg></div></div>
     <div id="runlog"></div><div class="sysmon" id="monitor"></div></div>`;
+  document.body.classList.remove('has-err');
   if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
   $('#runlog').addEventListener('click', async e => {  // delegated — survives shell() rewrites
     if (e.target.closest('#lh-golive')) { goLive(); return; }
+    if (e.target.closest('#hdr-again')) { runFlow(flowId); return; }
     if (!e.target.closest('#hdr-stop')) return;
     if (await askConfirm({ title: 'stop run?', ok: '■ stop',
       msg: `Kills run <b>${esc(id)}</b> — the running node's process group is terminated, remaining nodes are skipped.` })) {
@@ -418,7 +493,7 @@ async function viewRun(id) {
     const step = now => {
       const k = Math.min(1, (now - t0) / 350), e = 1 - Math.pow(1 - k, 3);
       g.view = { s: f.s + (t.s - f.s) * e, tx: f.tx + (t.tx - f.tx) * e, ty: f.ty + (t.ty - f.ty) * e };
-      g.render();
+      g.renderView();
       if (k < 1) track._raf = requestAnimationFrame(step);
     };
     track._raf = requestAnimationFrame(step);
@@ -435,6 +510,7 @@ async function viewRun(id) {
       ? (sel.id === pinned ? goLive() : pin(sel.id))   // re-click pinned node = back to live
       : goLive() });
 
+  let flowId = '', artifacts = null;
   let flowSpec = null, pinned = null, stick = true, hdr = '';
   let runStart = 0, runEnd = 0;      // run window for the header timer
   let focus = null, runDone = false, liveNid = null;  // trace tail state
@@ -449,6 +525,7 @@ async function viewRun(id) {
     `hsl(${[...nid].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7)} 70% 62%)`;
 
   function sev(t) {
+    if (/\b(0 (errors?|failed|failures))\b/i.test(t)) return 'ok';
     if (/\b(error|failed?|fatal|traceback|denied|refused)\b/i.test(t)) return 'err';
     if (/\bwarn(ing)?\b/i.test(t)) return 'warn';
     if (/\b(ok|success|done|completed|pushed|settled)\b/i.test(t)) return 'ok';
@@ -456,7 +533,7 @@ async function viewRun(id) {
   }
   function pushLn(cls, nid, text, ts) {
     const t = $('#trace'); if (!t) return;
-    const time = ts || new Date().toTimeString().slice(0, 8);
+    const time = ts || (ts === '' ? '' : clock(new Date()));
     const div = el('div', `ln ${cls}`);
     if (nid) div.dataset.nid = nid;
     div.innerHTML = `<span class="lt">${time}</span>` +
@@ -519,11 +596,11 @@ async function viewRun(id) {
     ln.after(xp); ln._xp = xp; ln.classList.add('xp-open');
     try {
       const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=0`);
-      const lines = r.lines ?? (r.log ? r.log.split('\n') : []);
+      const lines = r.lines || [];
       const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
       const body = lines
         .map(l => l.replace(ANSI, '').replace(/\s+$/, ''))
-        .filter(l => l && !l.startsWith('$ bwrap ') && !l.startsWith('# cwd='))
+        .filter(l => l && !l.startsWith('# cwd='))
         .map(l => `<div class="l ${sev(l)}">${esc(l)}</div>`).join('');
       xp.innerHTML = body || '(log empty)';
     } catch (e) { xp.textContent = `log unavailable: ${e.message}`; }
@@ -540,14 +617,17 @@ async function viewRun(id) {
     if (!nid) return;
     const off = offsets[nid] ?? 0;
     const r = await api.get(`/api/runs/${id}/logs/${nid}?offset=${off}`);
-    if (seq !== logSeq || nid !== focus) return;
-    const lines = r.lines ?? (r.log ? r.log.split('\n').slice(off) : null);
+    // a newer view, or a parallel tail that already printed these lines
+    if (seq !== logSeq || nid !== focus || (offsets[nid] ?? 0) !== off) return;
+    const lines = r.lines;
+    // the log file has no clock: only lines that arrive while we watch get one
+    const ts = off || liveNid === nid ? undefined : '';
     if (lines && lines.length) {
       const ANSI = /\x1b\[[0-9;]*[a-zA-Z]/g;
       for (const raw of lines) {
         const l = raw.replace(ANSI, '').replace(/\s+$/, '');
-        if (l.startsWith('$ bwrap ') || l.startsWith('# cwd=')) continue;  // plumbing header
-        feed(sev(l), nid, l);
+        if (!off && (!l || l.startsWith('$ ')) || l.startsWith('# cwd=')) continue;  // header: the node shows its command
+        feed(sev(l), nid, l, ts);
       }
       offsets[nid] = r.total;
     }
@@ -566,10 +646,11 @@ async function viewRun(id) {
   function seedsFrom(nodes) {
     for (const n of nodes.slice().sort((a, b) =>
       String(a.finished_at || '').localeCompare(String(b.finished_at || '')))) {
-      const ts = (n.finished_at || n.started_at || '').slice(11, 19);
+      const ts = clock(n.finished_at || n.started_at);
       const dur = JSON.parse(n.detail_json || '{}').duration_s;
       if (n.status === 'done') feed('ev ok', n.node_id, `✓ done${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
       else if (n.status === 'failed') feed('ev err', n.node_id, `✕ failed${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
+      else if (n.status === 'aborted') feed('ev warn', n.node_id, '■ aborted', ts);
       else if (n.status === 'running') feed('ev run', n.node_id, '▸ running…', ts);
       else if (n.status === 'skipped') feed('ev dim', n.node_id, '⊘ skipped', ts);
     }
@@ -597,7 +678,8 @@ async function viewRun(id) {
 
   async function load() {
     const d = await api.get(`/api/runs/${id}`);
-    if (!authOk || !d.run) return;
+    if (!authOk || stale() || !d.run) return;
+    flowId = d.run.flow_id;
     if (!flowSpec) {
       flowSpec = JSON.parse(d.run.spec_json || '{}');
       g.loadSpec({ nodes: flowSpec.nodes || [], edges: flowSpec.edges || [] });
@@ -616,7 +698,7 @@ async function viewRun(id) {
     }
     liveNid = runningNid;
     lastNodes = d.nodes || []; lastStatus = d.run.status;
-    lastFinTs = (d.run.finished_at || '').slice(11, 19);
+    lastFinTs = clock(d.run.finished_at);
     // real node start times + durations come from node_results — status.json lacks them
     for (const n of lastNodes) {
       if (n.started_at) startedAt[n.node_id] = Date.parse(n.started_at);
@@ -630,14 +712,18 @@ async function viewRun(id) {
     if (!load.finit) { load.finit = true; setFollow(!done); }
     if (done && follow) setFollow(false);
     if (follow && runningNid) track(runningNid);
-    runStart = Date.parse(d.run.created_at) || t0;
+    if (done && !artifacts) {
+      artifacts = [];
+      api.get(`/api/runs/${id}/artifacts`).then(r => { artifacts = r.files || []; if (!stale()) paintArtifacts(); });
+    }
+    runStart = Date.parse(d.run.started_at || d.run.created_at) || t0;   // queue wait isn't run time
     runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
     const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
     const focusRun = focus && states[focus]?.status === 'running' && startedAt[focus];
     const focusDur = focusRun ? ` · running ${fmtDur(Date.now() - startedAt[focus])}`
       : (durOf[focus] != null ? ` · took ${fmtDur(durOf[focus] * 1000)}` : '');
     const cur = focus ? `<span class="lh-focus">${pinned ? 'pinned' : 'watching'} <b style="color:${ncol(focus)}">${esc(focus)}</b>${focusDur}</span>` : '';
-    const stopBtn = done ? '' : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
+    const stopBtn = done ? `<button class="go lh-stop" id="hdr-again" title="run this flow again">↻ again</button>` : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
     const fname = d.run.flow_name || d.run.flow_id;
     if (!load.named) { load.named = true; setNav('runs', `run <b>${esc(fname)}</b>`); }
     const subSt = done
@@ -645,8 +731,11 @@ async function viewRun(id) {
       : `<span class="lh-running"><i class="pdot"></i>${esc(d.run.status)}</span>`;
     hdr = `<div class="lh-top"><span class="lh-id"><b>${esc(fname)}</b></span>` +
       `<span class="lh-right"><span class="lh-live-slot">${liveCtl()}</span><span class="elapsed">${(el_ / 60) | 0}:${String(el_ % 60).padStart(2, '0')}</span>${stopBtn}</span></div>` +
-      `<div class="lh-sub">${subSt}${cur ? ' · ' + cur : ''}</div>`;
+      `<div class="lh-sub">${subSt}${cur ? ' · ' + cur : ''}</div>` +
+      (d.run.error ? `<div class="lh-err">${esc(d.run.error)}</div>` : '');
+    document.title = `${done ? { completed: '✓', failed: '✕' }[d.run.status] || '■' : '▶'} ${fname} · QuantFlow`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
+    paintArtifacts();
     if (!load.seeded) {
       load.seeded = true;
       if (d.run.status === 'pending')
@@ -658,14 +747,27 @@ async function viewRun(id) {
     }
     if (runningNid && !pinned && stick && focus !== runningNid) showLog(runningNid);
   }
+  function paintArtifacts() {
+    const rl = $('#runlog');
+    if (!rl || !artifacts?.length || rl.querySelector('.arts')) return;
+    rl.append(el('div', 'arts', `<h5>artifacts</h5>${artifacts.slice(0, 40).map(f =>
+      `<a target="_blank" rel="noopener" href="/api/runs/${id}/artifacts/${f.path.split('/').map(encodeURIComponent).join('/')}"><span>${esc(f.path)}</span><em>${fmtSize(f.size)}</em></a>`).join('')}`));
+  }
   await load();
+  if (stale()) { mon.stop(); return; }
+  const onKey = e => { if (e.key === 'f' && !typing(e) && !e.ctrlKey && !e.metaKey) { setFollow(false); g.fitView(); } };
+  document.addEventListener('keydown', onKey);
   const tick = setInterval(() => {
     const e = $('.loghdr .elapsed');
     if (e && runStart) { const s = (((runEnd || Date.now()) - runStart) / 1000) | 0; e.textContent = `${(s / 60) | 0}:${String(s % 60).padStart(2, '0')}`; }
     if (focus) tail();
   }, 1500);
+  // a log event says "there is more" — the file stays the source of truth
+  let tailing = null;
+  const nudge = () => { tailing ??= setTimeout(() => { tailing = null; tail(); }, 90); };
   const es = subscribe(ev => {
     if (ev.run_id && ev.run_id !== id) return;
+    if (ev.type === 'log' && ev.node === focus) nudge();
     if (ev.type === 'run_start') load();           // queued run took the lane — refresh header/status
     if (ev.type === 'node_start') {
       g.setNodeState(ev.node, 'running');
@@ -687,7 +789,7 @@ async function viewRun(id) {
     if (ev.type === 'run_done') { feed('ev fin', '', `■ run ${ev.status || 'done'}`); load(); }
   });
   load();   // close the gap between the first load() and subscribe()
-  return () => { es.close(); mon.stop(); clearInterval(tick); cancelAnimationFrame(track._raf); };
+  return () => { document.removeEventListener('keydown', onKey); es.close(); mon.stop(); clearInterval(tick); cancelAnimationFrame(track._raf); };
 }
 
 // ---------------------------------------------------------------- btop monitor
@@ -700,16 +802,16 @@ class Monitor {
   start() { this.tick(); this.timer = setInterval(() => this.tick(), 2000); }
   stop() { clearInterval(this.timer); this.timer = null; }
   async tick() {
-    let s;
-    try { s = await api.get('/api/sys'); } catch { return; }
-    this.render(s);
+    if (document.hidden) return;   // nobody's looking — don't wake nvidia-smi
+    const s = await api.get('/api/sys');
+    if (s.ts && this.timer) this.render(s);
   }
   spark(vals, max, color) {
     if (vals.length < 2) return '';
     const W = 120, H = 14, pts = vals.slice(-30);
     const step = W / (pts.length - 1 || 1);
-    const p = pts.map((v, i) => `${(i * step).toFixed(1)},${(H - Math.min(1, v / max) * H).toFixed(1)}`).join(' ');
-    return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polyline points="${p}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
+    const p = pts.map((v, i) => `${(i * step).toFixed(1)},${(H - .75 - Math.min(1, v / max) * (H - 1.5)).toFixed(1)}`).join(' ');
+    return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polygon points="0,${H} ${p} ${W},${H}" fill="${color}" opacity=".14"/><polyline vector-effect="non-scaling-stroke" points="${p}" fill="none" stroke="${color}" stroke-width="1.5"/></svg>`;
   }
   gauge(pct, cls = '') {
     return `<div class="gauge ${cls}"><i style="width:${Math.min(100, pct)}%"></i></div>`;
@@ -782,22 +884,23 @@ const TRIG_GLYPH = { cron: '◷', file: '⛁', flow: '⇄', webhook: '⟐', manu
 const TRIG_ICON = { cron: '◷', file: '⛁', flow: '⇄', webhook: '⟐' };
 
 async function viewTriggers() {
+  const stale = guard();
   setNav('triggers');
   const { triggers } = await api.get('/api/triggers');
-  if (!authOk) return;
+  if (!authOk || stale()) return;
   $('#page').innerHTML = `<div class="screen"><h1>Triggers</h1>
     ${(triggers || []).length ? `<div class="cards">${triggers.map((t, i) => `
       <div class="fcard tcard ${t.enabled ? '' : 'off'}" data-flow="${esc(t.flow)}" data-idx="${t.idx}">
         <div class="tkind">${TRIG_GLYPH[t.kind] || '•'}<span>${t.kind}</span></div>
         <h3>${esc(t.flow)}</h3>
-        <div class="scard-when">${esc(t.summary)}</div>
+        <div class="scard-when">${esc(t.kind === 'cron' ? cronDesc(t.trigger?.expr) || t.summary : t.summary)}</div>
         <div class="scard-next">${t.kind === 'cron'
-          ? (t.next_fire ? `next fire <b>${esc(t.next_fire.slice(0, 19).replace('T', ' '))}</b> <span class="muted">· ${esc(relTime(t.next_fire))}</span>`
+          ? (t.next_fire ? `next fire <b>${stamp(t.next_fire)}</b> <span class="muted">· ${esc(relTime(t.next_fire))}</span>`
               : '<span class="muted">no upcoming fire</span>')
           : t.kind === 'webhook'
-            ? `<div class="hook-url"><code>${esc(t.hook_url || '')}</code></div>`
+            ? `<button class="hook-url" data-copy="${esc(location.origin + (t.hook_url || ''))}" title="copy the POST url — it carries its own key"><code>${esc((t.hook_url || '').replace(/key=.*/, 'key=…'))}</code> copy</button>`
             : `<span class="muted">${t.enabled ? 'listening' : 'disabled'}</span>`}</div>
-        <div class="scard-next muted">${t.last_fired ? `last fired ${esc(t.last_fired.slice(0, 19).replace('T', ' '))}` : 'never fired'}</div>
+        <div class="scard-next muted">${t.last_fired ? `last fired ${ago(t.last_fired)}` : 'never fired'}</div>
         <div class="row"><button class="go" data-fire>▶ fire now</button>
           <a class="go" href="#/flow/${esc(t.flow)}">edit</a></div>
       </div>`).join('')}</div>`
@@ -806,6 +909,8 @@ async function viewTriggers() {
          <div class="empty-title">no triggers yet</div>
          <div class="meta">triggers launch flows — a fired run joins the single-lane queue and waits its turn<br><br>
            open a flow and click the <b>● start</b> terminal — add cron / file-watch / flow-event / webhook triggers there (or write a <code>triggers:</code> list in the spec)</div></div>`}</div>`;
+  document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () =>
+    navigator.clipboard.writeText(b.dataset.copy).then(() => toast('webhook url copied', 'ok'), () => toast(b.dataset.copy)));
   document.querySelectorAll('[data-fire]').forEach(b => b.onclick = async () => {
     const card = b.closest('.tcard');
     const r = await api.post('/api/triggers/fire',
@@ -817,10 +922,15 @@ async function viewTriggers() {
 
 // ---------------------------------------------------------------- editor
 async function viewEditor(fid) {
+  const stale = guard();
   setNav('flows', `edit <b>${esc(fid)}</b>`);
   const d = await api.get(`/api/flows/${fid}`);
-  if (!authOk) return;
-  if (!d.flow) { $('#page').innerHTML = `<div class="screen"><h1>${fid}</h1><p class="err">${(d.errors || ['not found']).join('<br>')}</p></div>`; return; }
+  if (!authOk || stale()) return;
+  if (!d.flow) {
+    $('#page').innerHTML = `<div class="screen"><h1>${esc(fid)}</h1><p class="err">${(d.errors || [d.error || 'not found']).map(esc).join('<br>')}</p>
+      ${d.yaml ? `<p class="muted">The canvas can't draw a spec it can't parse. Fix it with <code>qflow edit ${esc(fid)}</code> and reload.</p><pre class="yaml">${esc(d.yaml)}</pre>` : ''}</div>`;
+    return;
+  }
   const flow = d.flow;
 
   $('#page').innerHTML = `
@@ -829,6 +939,9 @@ async function viewEditor(fid) {
         <span id="fb-id">${esc(flow.id)}</span>
         <div id="flow-props"></div>
         <span class="fb-gap"></span>
+        <button class="quiet" id="undo" title="undo — ctrl z" aria-label="undo">↶</button>
+        <button class="quiet" id="redo" title="redo — ctrl shift z" aria-label="redo">↷</button>
+        <button class="quiet" id="tidy" title="tidy layout — l">tidy</button>
         <button class="primary" id="save">save</button>
         <button class="go" id="run">▶ run</button>
         <span class="status${d.errors?.length ? ' err' : ''}" id="vstatus">${d.errors?.length ? 'invalid' : 'unchanged'}</span>
@@ -863,13 +976,40 @@ async function viewEditor(fid) {
 
   const g = new Graph($('#canvas'), {
     onSelect: sel => paintProps(sel),
-    onChange: () => { const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; $('#save').disabled = false; },
+    onChange: () => { if (loaded) { touch(); record(); } },
   });
+  let loaded = false;
+  const touch = () => {
+    dirty = true;
+    const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; $('#save').disabled = false;
+  };
+  // undo — snapshots of the whole document; a spec is a few KB
+  const past = [], future = [];
+  const snap = () => JSON.stringify({ g: g.toSpec(), t: flow.triggers, n: flow.notify, d: flow.description });
+  let now = '';
+  const record = debounce(() => {
+    const s = snap();
+    if (s === now) return;
+    past.push(now); if (past.length > 100) past.shift();
+    future.length = 0; now = s; paintUndo();
+  }, 180);
+  const paintUndo = () => { if ($('#undo')) { $('#undo').disabled = !past.length; $('#redo').disabled = !future.length; } };
+  const travel = (from, to) => {
+    if (!from.length) return;
+    to.push(now); now = from.pop();
+    const s = JSON.parse(now), view = g.view;
+    flow.triggers = s.t; flow.notify = s.n; flow.description = s.d;
+    loaded = false;
+    g.sel = null; g.loadSpec(s.g); g.view = view; paintDeco(); paintProps(null); g.render();
+    loaded = true; touch(); paintUndo();
+  };
+  const tidy = () => { g.autoLayout(); g.onChange(); };
   g.loadSpec(flow);
   g.fitView();
   flow.triggers = flow.triggers || [];
   flow.notify = flow.notify || {};
   const otherFlows = (await api.get('/api/flows')).flows?.map(f => f.id).filter(i => i !== flow.id) || [];
+  if (stale()) return;
   const trigLabel = t => t.enabled === false ? `${TRIG_GLYPH[t.kind] || '•'} off`
     : ({ cron: `◷ ${t.expr || ''}`, file: `⛁ ${(t.globs || []).join(',')}`,
          flow: `⇄ ${t.flow || ''}:${t.status || '*'}`, webhook: `⟐ ${t.name || ''}` })[t.kind] || t.kind;
@@ -883,6 +1023,10 @@ async function viewEditor(fid) {
   paintPalette();
   paintProps(null);
   $('#save').disabled = true;  // unchanged until first edit
+  now = snap(); loaded = true; paintUndo();
+  $('#undo').onclick = () => travel(past, future);
+  $('#redo').onclick = () => travel(future, past);
+  $('#tidy').onclick = tidy;
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
 
@@ -1047,7 +1191,7 @@ async function viewEditor(fid) {
       const box = pb.querySelector(`[data-prev="${i}"]`);
       const r = await api.get(`/api/cron/preview?expr=${encodeURIComponent(trigs[i].expr || '')}`);
       if (box) box.innerHTML = 'next: ' + ((r.next || []).map(x =>
-        `<span class="chip sm">${esc(x.slice(0, 16).replace('T', ' '))}</span>`).join('')
+        `<span class="chip sm">${stamp(x).slice(0, 16)}</span>`).join('')
         || '<span class="muted small">not a valid cron yet</span>');
     };
     const filePrev = async (i) => {
@@ -1206,11 +1350,7 @@ async function viewEditor(fid) {
         np.url = $('#p-url').value; np.run = $('#p-run').value;
         np.on_fail = $('#p-onfail').value;
         const nid = $('#p-id').value.trim();
-        if (nid && nid !== n.id && !g.nodes.has(nid)) {
-          g.nodes.delete(n.id); n.id = nid; g.nodes.set(nid, n);
-          g.edges.forEach(e => { if (e.a === sel.id) e.a = nid; if (e.b === sel.id) e.b = nid; });
-          g.sel = { type: 'node', id: nid };
-        }
+        rename(n, nid);
         $('#nf-url').hidden = np.channel !== 'webhook';
         $('#nf-run').hidden = np.channel !== 'command';
         g.render(); g.onChange();
@@ -1227,7 +1367,7 @@ async function viewEditor(fid) {
         <div class="field"><label class="chk"><input type="checkbox" id="p-par" ${p.parallel ? 'checked' : ''}> parallel — chains run concurrently (∥)</label>
           <div class="muted small">${nchains ? `${nchains} declared chains` : 'needs declared <code>branches:</code> in YAML — edge fan-out stays sequential'} — VRAM need sums across chains</div></div>` : ''}
         <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
-      bindProps(n, ['id', 'note']);
+      bindProps(n);
       const par = $('#p-par');
       if (par) par.onchange = () => { n.props.parallel = par.checked; g.render(); g.onChange(); };
       return;
@@ -1281,11 +1421,7 @@ async function viewEditor(fid) {
       np.sandbox.write = $('#p-sbwrite').value.split(',').map(s => s.trim()).filter(Boolean);
       np.sandbox.env = $('#p-sbenv').value.split(',').map(s => s.trim()).filter(Boolean);
       const nid = $('#p-id').value.trim();
-      if (nid && nid !== n.id && !g.nodes.has(nid)) {
-        g.nodes.delete(n.id); n.id = nid; g.nodes.set(nid, n);
-        g.edges.forEach(e => { if (e.a === sel.id) e.a = nid; if (e.b === sel.id) e.b = nid; });
-        g.sel = { type: 'node', id: nid };
-      }
+      rename(n, nid);
       g.render(); g.onChange();
     };
     pb.querySelectorAll('input,select,textarea').forEach(i => i.onchange = apply);
@@ -1313,29 +1449,31 @@ async function viewEditor(fid) {
     });
     $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
   }
-  function bindProps(n, fields) {
+  function rename(n, to) {
+    if (to === n.id || g.renameNode(n.id, to)) return;
+    $('#p-id').value = n.id;
+    toast(g.nodes.has(to) ? `'${to}' is already a node here` : 'ids: start with a letter, then letters, digits, - or _', 'err');
+  }
+  function bindProps(n) {
     $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
     $('#p-id').onchange = () => {
-      const nid = $('#p-id').value.trim();
-      if (nid && nid !== n.id && !g.nodes.has(nid)) {
-        g.nodes.delete(n.id); n.id = nid; g.nodes.set(nid, n);
-        g.edges.forEach(e => { if (e.a === g.sel?.id) e.a = nid; if (e.b === g.sel?.id) e.b = nid; });
-        g.sel = { type: 'node', id: nid };
-        g.render(); g.onChange();
-      }
+      rename(n, $('#p-id').value.trim());
+      g.onChange();
     };
     $('#p-note').onchange = () => { n.props.note = $('#p-note').value; g.onChange(); };
   }
 
-  $('#save').onclick = async () => {
+  const save = async () => {
+    if (document.activeElement?.closest?.('#props,#flow-props')) document.activeElement.blur();  // commit the field being typed in
     const spec = g.toSpec();
     spec.id = flow.id;
     spec.name = $('#f-name').value || flow.id;
-    const desc = $('#pf-desc') ? $('#pf-desc').value : (flow.description || '');
+    const desc = flow.description || '';
     if (desc.trim()) spec.description = desc.trim();
     const v = parseFloat($('#f-vram').value);
     if (v > 0) spec.vram_gb = v;
     spec.on_fail = $('#f-onfail').value;
+    if (flow.on_vram && flow.on_vram !== 'fail') spec.on_vram = flow.on_vram;
     // triggers/notify are canonical now — legacy `schedule:` migrates into
     // a cron trigger on save; private `_`-keys are engine internals
     const trigs = (flow.triggers || []).map(t =>
@@ -1344,18 +1482,29 @@ async function viewEditor(fid) {
     else if (flow.schedule) spec.schedule = flow.schedule;
     const nfy = flow.notify;
     if (nfy?.channels?.length && nfy.on?.length) spec.notify = nfy;
+    const sent = snap();
     const r = await api.put(`/api/flows/${flow.id}`, { flow: spec });
     const vs = $('#vstatus');
-    if (r.data.ok) { vs.textContent = 'saved ✓'; vs.className = 'status ok'; $('#save').disabled = true; }
-    else { vs.textContent = (r.data.errors || ['error'])[0]; vs.className = 'status err'; }
+    if (stale()) return false;
+    if (r.data.ok) {
+      if (snap() === sent) { dirty = false; $('#save').disabled = true; }
+      vs.textContent = r.data.warnings?.length ? `saved, ${r.data.warnings.length} warning${r.data.warnings.length > 1 ? 's' : ''}` : 'saved ✓';
+      vs.title = (r.data.warnings || []).join('\n'); vs.className = 'status ok';
+    } else { vs.title = vs.textContent = (r.data.errors || [r.data.error || 'save failed'])[0]; vs.className = 'status err'; }
+    return !!r.data.ok;
   };
-  $('#run').onclick = async () => {
-    const r = await api.post(`/api/flows/${flow.id}/run`);
-    if (r.data.run_id) location.hash = `#/run/${r.data.run_id}`;
-    else askMsg({ title: 'could not start run', msg: esc(r.data.error || (r.data.errors || ['failed']).join('<br>')) });
-  };
+  $('#save').onclick = save;
+  // what you see is what runs — pending edits are saved first
+  $('#run').onclick = async () => { if (!dirty || await save()) runFlow(flow.id); };
   const onKey = e => {
-    if (e.key === 'Delete' && g.sel && !e.target.closest('input,textarea,select')) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
+    if (typing(e) || document.querySelector('.modal-wrap,.pal-wrap')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? travel(future, past) : travel(past, future); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'f') g.fitView();
+    if (e.key === 'l') tidy();
+    if ((e.key === 'Delete' || e.key === 'Backspace') && g.sel) {
+      if (['__start', '__end'].includes(g.sel.id)) return;   // terminals stay
       if (g.sel.type === 'node') g.removeNode(g.sel.id);
       else g.removeEdge(g.sel.a, g.sel.b);
       g.sel = null; paintProps(null);
@@ -1364,7 +1513,7 @@ async function viewEditor(fid) {
   document.addEventListener('keydown', onKey);
   return () => {
     document.removeEventListener('keydown', onKey);
-    paletteRepaint = null;
+    paletteRepaint = null; dirty = false;
     if (pullTimer) { clearTimeout(pullTimer); pullTimer = null; }
   };
 }
@@ -1487,7 +1636,7 @@ function renderPulls(pulls) {
 
 async function pollPulls() {
   if (pullTimer) clearTimeout(pullTimer);
-  const { pulls } = await api.get('/api/models/pulls');
+  const { pulls = {} } = await api.get('/api/models/pulls');
   const box = $('#pulls');
   if (box) box.innerHTML = renderPulls(pulls);
   const newSuccess = Object.entries(pulls)
@@ -1507,23 +1656,38 @@ async function pollPulls() {
 }
 
 // ---------------------------------------------------------------- router
-let cleanup = null;
+// Views load data before they paint. `guard()` tells a slow one that the user
+// has moved on; whatever it still set up is torn down as soon as it returns.
+let cleanup = null, seq = 0;
+const guard = () => { const mine = seq; return () => mine !== seq; };
+const VIEWS = [
+  [/^#\/flow\/([\w-]+)/, viewEditor, true],
+  [/^#\/run\/([\w-]+)/, viewRun, true],
+  [/^#\/runs/, viewRuns],
+  [/^#\/(?:triggers|schedule)/, viewTriggers],
+  [/^/, viewFlows],
+];
+let here = location.hash;
 async function route() {
-  if (cleanup) { cleanup(); cleanup = null; }
   if (!authOk) { showLogin(); return; }
-  const h = location.hash || '#/flows';
-  // canvas views (editor, run) fill the viewport and hide the footer
-  document.body.classList.toggle('canvas', h.startsWith('#/run/') || h.startsWith('#/flow/'));
-  let m;
-  if ((m = h.match(/#\/flow\/([\w-]+)/))) return cleanup = await viewEditor(m[1]);
-  if ((m = h.match(/#\/run\/([\w-]+)/))) return cleanup = await viewRun(m[1]);
-  if (h === '#/runs') return cleanup = await viewRuns();
-  if (h === '#/triggers' || h === '#/schedule') return viewTriggers();
-  return cleanup = await viewFlows();
+  if (dirty && location.hash !== here) {
+    const to = location.hash;
+    history.replaceState({}, '', here || '#/flows');
+    if (!await askConfirm({ title: 'unsaved changes', ok: 'discard', msg: 'This flow has edits that were never saved.' })) return;
+    dirty = false;
+    location.hash = to;
+    return;
+  }
+  here = location.hash;
+  const mine = ++seq;
+  cleanup?.(); cleanup = null;
+  const h = here || '#/flows';
+  const [re, view, canvas] = VIEWS.find(v => v[0].test(h));
+  document.body.classList.toggle('canvas', !!canvas);   // canvas views hide the footer
+  const done = await view(h.match(re)[1]);
+  if (mine === seq) cleanup = done || null; else done?.();
 }
-
-function esc(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
+let dirty = false;   // the editor holds unsaved edits
+addEventListener('beforeunload', e => { if (dirty) e.preventDefault(); });
 
 boot();

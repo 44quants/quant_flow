@@ -21,7 +21,8 @@ Auth: the daemon requires `Authorization: Bearer $(cat
 
 ## The workflow — always
 
-1. **Draft** the YAML (reference below).
+1. **Draft** the YAML (reference below), or start from a working one:
+   `qflow templates`, then `qflow new <id> -t <template>`.
 2. **Validate** before installing — never install unvalidated YAML:
    `qflow validate <file>` or `POST :8400/api/flows/validate {"yaml": "…"}`
    → `{ok, errors, warnings}`.
@@ -65,7 +66,7 @@ edges: [[gather, summarize]]
 
 ```yaml
 triggers:                        # OR semantics — any fires a queued run
-  - kind: cron; expr: "0 7 * * *"     # shorthand: `- cron: "0 7 * * *"`
+  - kind: cron; expr: "0 7 * * *"     # LOCAL time; shorthand: `- cron: "0 7 * * *"`
   - kind: file; glob: ~/out/*.jsonl; debounce_s: 30   # mtime watch
   - kind: flow; flow: upstream-id; status: completed  # run_done chaining
     pass_artifacts: true               # → QFLOW_TRIGGER_RUN_DIR

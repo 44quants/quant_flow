@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QuantFlow · Local Agent Orchestration</title>
 <link rel="icon" href="/static/favicon.svg">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
@@ -17,12 +17,14 @@
     <a href="#/triggers" data-nav="triggers">Triggers</a>
     <span id="crumb"></span>
   </nav>
-  <div id="vram" title="VRAM free/total (daemon estimate)"></div>
+  <button id="cmdk" title="command palette">⟩ <span>jump to…</span> <kbd>ctrl k</kbd></button>
+  <div id="vram" title="VRAM in use, all GPUs (nvidia-smi)"></div>
 </header>
+<div id="offline" role="alert">daemon unreachable — retrying. Is <code>qflow serve</code> up?</div>
 <main id="page"></main>
 <footer id="app-footer">
   <span>QuantFlow · Local Agent Orchestration</span>
-  <span>© 44quants</span>
+  <span>press <kbd>?</kbd> for keys · © 44quants</span>
 </footer>
 <script type="module" src="/static/app.js"></script>
 </body>
