@@ -1,7 +1,7 @@
 // QuantFlow SPA — router, flows, editor, live runs, schedule.
-import { Graph } from '/static/graph.js';
+import { Graph } from './graph.js';
 import { esc, clock, stamp, ago, fmtDur, fmtSize, toast, palette, globalKeys, typing,
-         thumb, history as runStrip } from '/static/ui.js';
+         thumb, history as runStrip } from './ui.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };

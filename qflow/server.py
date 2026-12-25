@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hmac
 import json
 import os
@@ -28,9 +29,9 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import (
     FileResponse, JSONResponse, RedirectResponse, StreamingResponse)
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .webui import WEB, Assets, page
 from . import __version__, spec
 from .config import Config, ensure_token, write_private
 from .db import DB
@@ -39,7 +40,6 @@ from .engine import notify, triggers as trigmod, vram
 from . import sysmon
 from .engine.sandbox import available as sandbox_available
 
-WEB = Path(__file__).parent / "web"
 
 MAX_PENDING = 64  # queued-run backstop — a runaway trigger can't fill memory
 
@@ -429,7 +429,7 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/login", include_in_schema=False)
     def login_page():
-        return FileResponse(WEB / "login.html")
+        return page("login.html")
 
     @app.get("/api/me")
     def me() -> dict:
@@ -955,12 +955,30 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/")
     def index():
-        return FileResponse(WEB / "index.html")
+        return page("index.html")
 
     if WEB.is_dir():
-        app.mount("/static", StaticFiles(directory=WEB), name="static")
+        app.mount("/static", Assets(), name="static")
 
     return app
+
+
+def claim(db_path: Path):
+    """One daemon per database. A second one would take the first one's live
+    runs for leftovers of a crash and mark them aborted. Returns the open lock
+    (keep it; the kernel frees it when the process dies) or None if taken."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(db_path.with_suffix(".lock"), "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
 
 
 def port_busy(port: int) -> bool:

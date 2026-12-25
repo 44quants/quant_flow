@@ -284,13 +284,18 @@ def logs(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"),
 def serve(port: int = typer.Option(0, help="override config port (default 8400)"),
           open_: bool = typer.Option(False, "--open", help="open the UI in a browser")):
     """Run the daemon: engine + scheduler + REST + canvas UI."""
-    from .server import port_busy, serve as _serve
+    from .server import claim, port_busy, serve as _serve
     cfg = load()
     if port:
         cfg.port = port
     if port_busy(cfg.port):
         err_console.print(f"[red]port {cfg.port} is taken[/] — a daemon already running? "
                           "try `systemctl --user status qflow`, or pick --port")
+        raise typer.Exit(1)
+    lock = claim(cfg.db_path)       # held until this process ends
+    if lock is None:
+        err_console.print(f"[red]another daemon is using[/] {cfg.db_path} — "
+                          "stop it first; two would abort each other's runs")
         raise typer.Exit(1)
     _serve(cfg, open_browser=open_)
 

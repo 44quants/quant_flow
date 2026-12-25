@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import re
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -159,6 +160,22 @@ class Api(Tmp):
         self.assertEqual(anon.get("/api/flows", headers={"host": "evil.test"}).status_code, 403)
         r = anon.post("/api/login", json={"token": "x"}, headers={"origin": "http://evil.test"})
         self.assertEqual(r.status_code, 403)
+
+    def test_one_daemon_per_database(self):
+        first = server.claim(self.cfg.db_path)
+        self.assertIsNotNone(first)
+        self.assertIsNone(server.claim(self.cfg.db_path))
+        first.close()
+        server.claim(self.cfg.db_path).close()
+
+    def test_page_links_versioned_assets(self):
+        """A cached script of an older release must not run on a newer page."""
+        html = self.c.get("/").text
+        links = re.findall(r'(?:src|href)="(/static/[^"#]+)"', html)
+        self.assertGreater(len(links), 3)
+        for link in links:
+            self.assertRegex(link, r"^/static/v-[0-9a-f]{8}/")
+            self.assertEqual(self.c.get(link).status_code, 200, link)
 
     def test_save_keeps_the_file_and_refuses_to_clobber(self):
         (self.cfg.flows_dir / "hand-named.yml").write_text(
