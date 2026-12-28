@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -32,7 +33,7 @@ from typing import Any, Callable
 
 from ..db import DB
 from ..spec import Flow, Node
-from . import notify, sandbox, vram
+from . import inputs, notify, sandbox, vram
 
 Emit = Callable[[dict], None]
 
@@ -83,7 +84,11 @@ class RunHandle:
                 pass
 
 
-def _node_cmd(node: Node) -> list[str]:
+# no shell touches a prompt, so these would reach the model as literal text
+_PROMPT_VARS = re.compile(r"\$\{?(QFLOW_RUN_DIR|QFLOW_ARTIFACTS)\b\}?")
+
+
+def _node_cmd(node: Node, env: dict[str, str] | None = None) -> list[str]:
     if node.kind == "script":
         return ["bash", "-c", node.run]
     if node.kind == "agent":
@@ -93,7 +98,7 @@ def _node_cmd(node: Node) -> list[str]:
         if node.model:
             cmd += ["--model", node.model]
         prompt = node.prompt or "Run your full cycle according to your instructions."
-        return cmd + [prompt]
+        return cmd + [_PROMPT_VARS.sub(lambda m: (env or {}).get(m[1], m[0]), prompt)]
     return []  # fork/join markers — not executed
 
 
@@ -224,9 +229,9 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     ctx.db.node_status(run_id, nid, "running", log_path=str(log_path))
     ctx.emit({"type": "node_start", "node": nid, "kind": node.kind})
 
-    cmd = _node_cmd(node)
-    cwd = node.workdir or str(ctx.run_dir)
     env = _node_env(node, ctx, ctx.secrets)
+    cmd = _node_cmd(node, env)
+    cwd = node.workdir or str(ctx.run_dir)
     argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
 
     t0, code, timed_out = time.time(), -1, False
@@ -459,8 +464,11 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
              overhead: float = vram.DEFAULT_OVERHEAD,
              run_id: str | None = None,
              trigger: dict | None = None, payload: dict | None = None,
-             enqueued: bool = False) -> dict[str, Any]:
+             enqueued: bool = False, step: str | None = None) -> dict[str, Any]:
     """Execute a flow to completion. Returns a run summary dict.
+
+    `step` runs that one step and nothing else, with the files the steps
+    before it left behind the last time they finished (see inputs.py).
 
     `enqueued=True` means the queue already created a pending row — the run
     flips it to running instead of inserting a fresh one.
@@ -474,11 +482,18 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
     (run_dir / "logs").mkdir(parents=True, exist_ok=True)
     (run_dir / "artifacts").mkdir(parents=True, exist_ok=True)
 
+    whole = flow
+    if step:
+        if step not in flow.nodes or flow.nodes[step].kind in ("fork", "join"):
+            raise ValueError(f"'{step}' is not a step of {flow.id}")
+        flow, trigger, payload = flow.only(step), {"kind": "step"}, {"step": step}
     trigger = trigger or {"kind": "manual"}
     if enqueued:
         db.start_run(run_id)
     else:
-        db.add_run(run_id, flow.id, flow.name, spec_snapshot(flow))
+        db.add_run(run_id, flow.id, flow.name, spec_snapshot(flow),
+                   trigger=trigger.get("kind", "manual"),
+                   trigger_payload=json.dumps(payload or {}))
     sizes = vram.model_sizes(ollama_url) if any(
         n.kind == "agent" for n in flow.nodes.values()) else {}
     ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes,
@@ -497,12 +512,12 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
         val = (payload or {}).get(src_key) or trigger.get(src_key)
         if val and env_name not in ctx.trigger_env:
             ctx.trigger_env[env_name] = str(val)
-    if payload:
+    if payload and not step:
         (run_dir / "trigger.json").write_text(
             json.dumps({"trigger": trigger, "payload": payload}, indent=2))
         ctx.trigger_env["QFLOW_TRIGGER_JSON"] = str(run_dir / "trigger.json")
     _status_json(run_dir, ctx.state)
-    emit({"type": "run_start", "run_id": run_id, "flow": flow.id})
+    emit({"type": "run_start", "run_id": run_id, "flow": flow.id, "step": step})
 
     def finish(status: str, error: str | None = None) -> dict[str, Any]:
         ctx.state["status"] = status
@@ -512,12 +527,18 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
         _status_json(run_dir, ctx.state)
         db.finish_run(run_id, status, error)
         emit({"type": "run_done", "run_id": run_id, "flow": flow.id,
-              "status": status, "error": error})
+              "status": status, "error": error, "step": step})
         return {"run_id": run_id, "status": status, "run_dir": str(run_dir),
                 "error": error,
                 "started": ctx.state.get("started"),
                 "finished": ctx.state.get("finished")}
 
+    if step:
+        ctx.state["inputs"], missing = inputs.lend(whole, step, db, runs_dir, run_dir)
+        ctx.state["missing"] = missing
+        for nid in missing:
+            emit({"type": "warn", "node": step,
+                  "msg": f"no files from '{nid}': it hasn't finished a run yet"})
     try:
         levels = flow.levels()
     except ValueError as e:

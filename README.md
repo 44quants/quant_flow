@@ -60,14 +60,31 @@ uv run qflow new my-flow -t kessel-run
 uv run qflow run my-flow -v
 ```
 
-From scratch: **+ new flow** → *Blank* → drag a `script` node from the left palette →
-wire `● start` → node → `◎ end` → set `run: echo hello` → **save** → **▶ run**.
+From scratch: **+ new flow** → *Blank*. Then build it step by step:
 
-Want it to fire by itself? Click the **● start** circle — the trigger
-editor opens. Pick `⏱ cron` → `daily at…` → set a time. Done — no cron
-syntax needed. Click **◎ end** to add notifications ("ping me when it
-finishes") — `desktop` pops a system notification, `webhook` POSTs to
-ntfy.sh/Gotify, `smtp` sends real email.
+| you want to | on the canvas | in a shell |
+|---|---|---|
+| see what there is | | `qflow tree my-flow`, `qflow steps` |
+| add the next step | **+ add step**, or `A` | `qflow add my-flow script run='date'` |
+| put one in between | **+** on the wire | `qflow add my-flow fetch --after a` (or `--before b`) |
+| do two things at once | **+ alongside**, or `B` | `qflow add my-flow script --beside a` |
+| change a step | click it | `qflow set my-flow a run=@job.sh timeout_min=5` |
+| try one step alone | **▶ try this step**, or `T` | `qflow run my-flow --step a` |
+| use an earlier step's file | click its chip under the command | `$QFLOW_RUN_DIR/artifacts/<step>/<file>` |
+| move or remove one | drag it onto a wire, `Del` | `qflow move my-flow a --after b`, `qflow drop my-flow a` |
+| wire by hand | drag from a dot onto a step | `qflow wire my-flow a b`, `qflow unwire my-flow a b` |
+| find what's wrong | the **!** on a step | `qflow validate my-flow` |
+| start it by itself | **+ schedule** | `qflow when my-flow --daily 07:00` |
+| hear about it | **+ notify me** | `qflow notify my-flow desktop --on failed` |
+
+Steps are always wired in for you, and removing one closes the gap.
+Trying a step really runs it, on copies of the files the steps before it
+left the last time they worked; it doesn't notify anyone, start other flows
+or count in the flow's history. Problems come with a fix: a button on the
+canvas, the command to type in the shell.
+
+Both ways edit the same YAML. An edit rewrites the file, so comments don't
+survive it; if there were any, the old file stays next to it as `.bak`.
 
 Everything the UI does is plain YAML — this is the same flow:
 
@@ -134,8 +151,10 @@ triggers and notify channels.
 ## Keyboard
 
 `Ctrl K` jumps anywhere and runs any flow. `?` lists the rest: `g f` /
-`g r` / `g t` switch views; in the editor `Ctrl S` saves, `Ctrl Z` undoes,
-`L` tidies the layout, `F` fits it to the window.
+`g r` / `g t` switch views; in the editor `A` adds the next step, `B` one
+alongside, `T` tries the selected one, arrows walk between steps, `Enter`
+edits, `Esc` goes back to the canvas, `Ctrl D` duplicates, `Del` removes,
+`Ctrl S` saves, `Ctrl Z` undoes, `L` tidies, `F` fits it to the window.
 
 ## Troubleshooting
 
@@ -150,7 +169,8 @@ triggers and notify channels.
 
 CLI mirror: `qflow list|validate|run|runs|show|logs|stop|cancel|prune|
 token|triggers|schedules|models|pull|export|new|templates|edit|install|rm|
-service|doctor`. `Ctrl C` on a foreground `qflow run` is the kill-switch:
+service|doctor`, and for building `tree|steps|add|set|move|drop|copy|wire|
+unwire|when|notify`. `Ctrl C` on a foreground `qflow run` is the kill-switch:
 the node's process tree dies and the run is recorded as aborted.
 Old runs pile up; `qflow prune --days 30` shows what would go, `--yes`
 deletes it.

@@ -52,6 +52,14 @@ uv run qflow list                    # flows in the store (same set as UI)
 uv run qflow validate <id|file>      # accepts flow ids too
 uv run qflow new / edit / install / rm  # flow write ops on the store
 uv run qflow templates               # starter flows; `qflow new <id> -t <template>`
+uv run qflow tree <id>               # outline: order, branches, files left last time
+uv run qflow steps                   # ready-made steps (qflow/steps.yaml)
+uv run qflow add <id> <step> [k=v…] [--after|--before|--beside X]   # wires itself in
+uv run qflow set <id> [step] k=v…    # e.g. run=@job.sh sandbox.net=full; no step = the flow
+uv run qflow move|drop|copy <id> <step> ; qflow wire|unwire <id> a b
+uv run qflow when <id> --daily 07:00 | --file GLOB | --after FLOW | --webhook NAME | --remove N
+uv run qflow notify <id> desktop --on failed
+uv run qflow run <id> --step <name>  # one step, on the files earlier steps left
 uv run qflow prune --days 30         # dry run; --yes deletes finished runs + workspaces
 uv run qflow service show|install|uninstall   # systemd user unit
 uv run qflow run <id|file> -v        # foreground, streams node logs
@@ -76,7 +84,14 @@ TOKEN=$(cat ~/.config/quantflow/token)    # or `qflow token`
 H="Authorization: Bearer $TOKEN"
 curl -H "$H" :8400/api/flows              # list (all flows in the store)
 curl -H "$H" -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
+                                          # add "rev" (from GET) → 409 if it changed since
+curl -H "$H" -X POST :8400/api/flows/edit -d '{"flow":{…},"op":{"op":"add","step":"fetch","at":{"after":"a"}}}'
+                                          # → {flow, focus}; changes nothing on disk
+curl -H "$H" -X POST :8400/api/flows/validate -d '{"flow":{…}}'  # + problems[{node,msg,fix}]
+curl -H "$H" :8400/api/steps              # the step library
+curl -H "$H" :8400/api/flows/<id>/files   # what each step left when it last worked
 curl -H "$H" -X POST :8400/api/flows/<id>/run     # → {"run_id": ..., "position": n}
+                                          # body {"step": "<name>"} runs just that one
 curl -H "$H" :8400/api/runs | :8400/api/runs/<id> # status + per-node results
 curl -H "$H" :8400/api/runs/<id>/logs/<node>?offset=0   # {lines, total}
 curl -H "$H" :8400/api/runs/<id>/artifacts        # {files:[{path,size}]}; append /<path> to fetch one
@@ -164,6 +179,12 @@ cron view. Deployment for real machines: systemd user unit in
   take `const stale = guard()` first and bail out after every await, or a
   slow view paints over the next one. `g.render()` rebuilds the SVG
   (coalesced per frame); pan/zoom only needs `g.renderView()`.
+- **one set of edits**: whatever changes the shape of a flow is an op in
+  `edit.py`; the canvas sends it to `/api/flows/edit`, the CLI
+  (`cli_build.py`) applies it directly. Add new gestures there, never in JS,
+  so both stay equal. `advice.py` finds likely mistakes; its fixes are ops.
+- step runs (`trigger='step'`) fire no triggers or notifications and stay
+  out of the flow's history; `engine/inputs.py` lends them earlier files.
 - secrets reach nodes through the process environment, never argv — argv
   is world-readable in /proc and used to land in the logs.
 - executor never silently swallows node failures — `on_fail` decides.

@@ -18,8 +18,14 @@ from ..spec import Flow, Node
 from . import notify, sandbox
 
 
+class _Live(str):
+    """Text in which $RUN_DIR stays a variable."""
+
+
 def _q(a: str) -> str:
     """Quote for emitted bash: $-paths expand at runtime, everything else literal."""
+    if isinstance(a, _Live):
+        return _dq(a)
     if a.startswith("$"):
         return f'"{a}"'
     return shlex.quote(a)
@@ -40,7 +46,9 @@ def _cmd(node: Node) -> list[str]:
             cmd += ["--agent", node.agent]
         if node.model:
             cmd += ["--model", node.model]
-        cmd += [node.prompt or "Run your full cycle according to your instructions."]
+        prompt = node.prompt or "Run your full cycle according to your instructions."
+        cmd += [_Live(re.sub(r"\$\{?QFLOW_ARTIFACTS\b\}?", f"$RUN_DIR/artifacts/{node.id}",
+                             re.sub(r"\$\{?QFLOW_RUN_DIR\b\}?", "$RUN_DIR", prompt)))]
         return cmd
     return []
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -32,11 +33,11 @@ from fastapi.responses import (
 from pydantic import BaseModel
 
 from .webui import WEB, Assets, page
-from . import __version__, spec
+from . import __version__, advice, edit, spec
 from .config import Config, ensure_token, write_private
 from .db import DB
 from .engine.executor import RunHandle, run_flow, spec_snapshot
-from .engine import notify, triggers as trigmod, vram
+from .engine import inputs, notify, triggers as trigmod, vram
 from . import sysmon
 from .engine.sandbox import available as sandbox_available
 
@@ -47,6 +48,20 @@ MAX_PENDING = 64  # queued-run backstop — a runaway trigger can't fill memory
 class FlowBody(BaseModel):
     yaml: str | None = None
     flow: dict | None = None  # canvas posts the spec object; we serialize to YAML
+    rev: str | None = None    # what it was based on; refused if the file moved on
+
+
+def _rev(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+class EditBody(BaseModel):
+    flow: dict
+    op: dict
+
+
+class RunBody(BaseModel):
+    step: str | None = None    # only this one
 
 
 class PullBody(BaseModel):
@@ -135,8 +150,10 @@ class RunQueue:
     # ------------------------------------------------------------ state
 
     def _busy(self, flow_id: str) -> bool:
+        # trying a step doesn't count: the 07:00 run must not be merged into it
         return (flow_id in self._flow_of.values()
-                or any(fl.id == flow_id for fl, _, _ in self._pending.values()))
+                or any(fl.id == flow_id and trig.get("kind") != "step"
+                       for fl, trig, _ in self._pending.values()))
 
     def is_busy(self, flow_id: str) -> bool:
         with self._lock:
@@ -164,13 +181,15 @@ class RunQueue:
                 payload: dict | None = None) -> dict:
         trigger = trigger or {"kind": "manual"}
         kind = trigger.get("kind", "manual")
+        step = (payload or {}).get("step") if kind == "step" else None
         with self._lock:
-            if kind != "manual" and self._busy(flow.id):
+            if kind not in ("manual", "step") and self._busy(flow.id):
                 return {"deduped": True}
             if len(self._pending) >= MAX_PENDING:
                 return {"error": f"queue full ({MAX_PENDING} pending)"}
             run_id = secrets.token_hex(6)
-            self.db.add_run(run_id, flow.id, flow.name, spec_snapshot(flow),
+            self.db.add_run(run_id, flow.id, flow.name,
+                            spec_snapshot(flow.only(step) if step else flow),
                             status="pending", trigger=kind,
                             trigger_payload=json.dumps(payload or {}))
             self._pending[run_id] = (flow, trigger, payload or {})
@@ -212,10 +231,12 @@ class RunQueue:
             if item is None:
                 continue  # cancelled while queued
             flow, trigger, payload = item
+            step = payload.get("step") if trigger.get("kind") == "step" else None
             handle = RunHandle(run_id)
             with self._lock:
                 self.handles[run_id] = handle
-                self._flow_of[run_id] = flow.id
+                if not step:
+                    self._flow_of[run_id] = flow.id
 
             def emit(ev: dict) -> None:
                 # tag every run-scoped event — run views filter on run_id,
@@ -233,8 +254,9 @@ class RunQueue:
                                ollama_url=self.cfg.ollama_url,
                                overhead=self.cfg.vram_overhead,
                                run_id=run_id, trigger=trigger, payload=payload,
-                               enqueued=True)
-                notify.run_done(flow, res, self.cfg.conf_dir, emit)
+                               enqueued=True, step=step)
+                if not step:
+                    notify.run_done(flow, res, self.cfg.conf_dir, emit)
             except Exception as e:  # noqa: BLE001
                 # this thread is the only lane — if it dies, every later run
                 # queues forever. Fail the run, keep the lane.
@@ -242,7 +264,7 @@ class RunQueue:
                 with contextlib.suppress(Exception):
                     self.db.finish_run(run_id, "failed", err)
                 emit({"type": "run_done", "run_id": run_id, "flow": flow.id,
-                      "status": "failed", "error": err})
+                      "status": "failed", "error": err, "step": step})
             finally:
                 with self._lock:
                     self.handles.pop(run_id, None)
@@ -304,12 +326,8 @@ def _thumb(f: spec.Flow) -> dict[str, Any]:
     """Geometry for the card's mini-map: nodes + edges by index."""
     ids = list(f.nodes)
     pos = {nid: i for i, nid in enumerate(ids)}
-    links = [(a, b) for a, b in f.edges if a in pos and b in pos]
-    for n in f.nodes.values():
-        for chain in n.branches:
-            links += zip([n.id, *chain], chain)
     return {"nodes": [[f.nodes[i].kind, f.nodes[i].x, f.nodes[i].y] for i in ids],
-            "edges": [[pos[a], pos[b]] for a, b in links if a in pos and b in pos]}
+            "edges": [[pos[a], pos[b]] for a, b in f.wires() if a in pos and b in pos]}
 
 
 def _flow_summary(path: Path) -> dict[str, Any]:
@@ -514,7 +532,8 @@ def create_app(cfg: Config) -> FastAPI:
         if not p:
             return JSONResponse({"error": "flow not found"}, 404)
         r = spec.load(p)
-        out = {"file": p.name, "yaml": p.read_text(),
+        text = p.read_text()
+        out = {"file": p.name, "yaml": text, "rev": _rev(text),
                "errors": r.errors, "warnings": r.warnings}
         if r.flow:
             f = r.flow
@@ -529,15 +548,16 @@ def create_app(cfg: Config) -> FastAPI:
                     {k: v for k, v in vars(n).items() if v not in ("", [], {}, None)}
                     for n in f.nodes.values()],
             }
+            # a spec may leave start/end out; the canvas draws them wired
+            out["flow"]["edges"] = edit.Doc(out["flow"]).edges
         return out
 
     @app.put("/api/flows/{fid}")
     def flow_save(fid: str, body: FlowBody):
-        import yaml as _yaml
         if not _http_flow_ok(fid):
             return JSONResponse({"error": "invalid flow id"}, 400)
         if body.flow is not None:
-            text = _yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
+            text = edit.dumps(body.flow)
         elif body.yaml:
             text = body.yaml
         else:
@@ -554,11 +574,14 @@ def create_app(cfg: Config) -> FastAPI:
             return JSONResponse({"ok": False, "errors": [
                 f"spec says id '{r.flow.id}', which is another existing flow"]}, 409)
         target = target or cfg.flows_dir / f"{r.flow.id}.yaml"
+        if body.rev and target.is_file() and _rev(target.read_text()) != body.rev:
+            return JSONResponse({"ok": False, "changed": True, "error":
+                                 "the flow was changed somewhere else since it was opened"}, 409)
         cfg.flows_dir.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
-        tmp.write_text(text)
-        tmp.replace(target)
-        return {"ok": True, "flow": r.flow.id, "warnings": r.warnings}
+        kept = edit.write(target, text, keep=body.flow is not None)
+        return {"ok": True, "flow": r.flow.id, "warnings": r.warnings,
+                "rev": _rev(target.read_text()),
+                "kept": str(kept) if kept else None}
 
     @app.delete("/api/flows/{fid}")
     def flow_delete(fid: str):
@@ -572,16 +595,41 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.post("/api/flows/validate")
     def flow_validate(body: FlowBody):
-        import yaml as _yaml
-        text = (_yaml.safe_dump(body.flow, sort_keys=False, allow_unicode=True)
-                if body.flow is not None else (body.yaml or ""))
+        """`problems` = errors + warnings + advice, pinned to steps, with fixes."""
+        text = edit.dumps(body.flow) if body.flow is not None else (body.yaml or "")
         if len(text) > _MAX_SPEC:
             return JSONResponse({"error": "spec too large"}, 413)
         r = spec.loads(text)
-        return {"ok": r.ok, "errors": r.errors, "warnings": r.warnings}
+        return {"ok": r.ok, "errors": r.errors, "warnings": r.warnings,
+                "problems": advice.check(text, set(notify.load_secrets(cfg.conf_dir)))}
+
+    @app.post("/api/flows/edit")
+    def flow_edit(body: EditBody):
+        """One edit on a flow object → the new object. Stores nothing."""
+        try:
+            flow, focus = edit.apply(body.flow, body.op)
+        except edit.EditError as e:
+            return JSONResponse({"error": str(e)}, 422)
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            return JSONResponse({"error": f"malformed edit: {e}"}, 400)
+        return {"ok": True, "flow": flow, "focus": focus}
+
+    @app.get("/api/steps")
+    def steps() -> dict:
+        """Ready-made steps for edits of the kind {op: add, step: <id>}."""
+        return {"steps": [{k: s[k] for k in ("id", "name", "hint")}
+                          | {"kind": s["node"]["kind"] if "node" in s else "fork"}
+                          for s in edit.step_library()]}
+
+    @app.get("/api/flows/{fid}/files")
+    def flow_files(fid: str):
+        """What each step left behind the last time it worked."""
+        p = _find_flow(fid) if _http_flow_ok(fid) else None
+        r = spec.load(p) if p else None
+        return {"steps": inputs.last_files(r.flow, db, cfg.runs_dir) if r and r.flow else {}}
 
     @app.post("/api/flows/{fid}/run")
-    def flow_run(fid: str):
+    def flow_run(fid: str, body: RunBody | None = None):
         if not _http_flow_ok(fid):
             return JSONResponse({"error": "invalid flow id"}, 400)
         p = _find_flow(fid)
@@ -590,7 +638,13 @@ def create_app(cfg: Config) -> FastAPI:
         r = spec.load(p)
         if not r.ok or not r.flow:
             return JSONResponse({"ok": False, "errors": r.errors}, 422)
-        res = q.enqueue(r.flow, {"kind": "manual"})
+        step = body.step if body else None
+        if step:
+            if step not in r.flow.nodes or r.flow.nodes[step].kind in ("fork", "join"):
+                return JSONResponse({"error": f"'{step}' is not a step of this flow"}, 404)
+            res = q.enqueue(r.flow, {"kind": "step"}, {"step": step})
+        else:
+            res = q.enqueue(r.flow, {"kind": "manual"})
         if res.get("error"):
             return JSONResponse({"error": res["error"]}, 503)
         return {"ok": True, "run_id": res["run_id"], "position": res["position"]}
@@ -926,8 +980,10 @@ def create_app(cfg: Config) -> FastAPI:
             "concept": "flows = UML activity diagrams in YAML; nodes = agent (opencode) | script | notify | fork | join; runs are queued (single lane), sandboxed, VRAM-checked; triggers launch runs, notify reports them",
             "auth": "all endpoints need Authorization: Bearer <token> — `qflow token` prints it (except /api/hooks which uses per-hook ?key=)",
             "endpoints": [
-                "GET /api/flows · GET/PUT/DELETE /api/flows/<id> · POST /api/flows/validate {yaml}",
-                "POST /api/flows/<id>/run — enqueues (pending → running); events stream on GET /api/events (SSE)",
+                "GET /api/flows · GET/PUT/DELETE /api/flows/<id> · POST /api/flows/validate {yaml|flow} → {ok, errors, warnings, problems[{level, node, msg, fix}]}",
+                "POST /api/flows/edit {flow, op} → {flow, focus} — pure, saves nothing; op: {op: add, step, name?, set?, at: {after|before|beside|from: id} | {between: [a, b]}} · remove · move · rename · connect · disconnect · duplicate · parallel · set",
+                "GET /api/steps — ready-made steps for op=add · GET /api/flows/<id>/files — files each step left last time",
+                "POST /api/flows/<id>/run {step?} — enqueues (pending → running); step = run only that one, on the files earlier steps left; events stream on GET /api/events (SSE)",
                 "GET /api/runs · GET /api/runs/<id> · POST /api/runs/<id>/stop · POST /api/runs/<id>/cancel (pending only)",
                 "GET /api/runs/<id>/logs/<node>?offset=N → {lines, total} · GET /api/runs/<id>/artifacts[/<path>]",
                 "GET /api/triggers — every flow trigger + next/last fire · POST /api/triggers/fire {flow, idx}",

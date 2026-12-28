@@ -5,6 +5,7 @@ import { esc, clock, stamp, ago, fmtDur, fmtSize, toast, palette, globalKeys, ty
 
 const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const parse = t => { try { return JSON.parse(t || '{}') || {}; } catch { return {}; } };
 const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 let authOk = false, loginShown = false;
@@ -80,8 +81,8 @@ async function boot() {
   route();
 }
 
-async function runFlow(id) {
-  const { data } = await api.post(`/api/flows/${id}/run`);
+async function runFlow(id, step) {
+  const { data } = await api.post(`/api/flows/${id}/run`, step ? { step } : undefined);
   if (data.run_id) location.hash = `#/run/${data.run_id}`;
   else askMsg({ title: 'could not start run', msg: (data.errors || [data.error || 'failed']).map(esc).join('<br>') });
 }
@@ -416,7 +417,7 @@ async function viewRuns() {
     return `<tr class="${queued ? 'queued' : ''}">
     <td class="rname"><a href="#/run/${r.id}" title="${esc(r.flow_name || r.flow_id)}">${esc(r.flow_name || r.flow_id)}</a><span class="runsub">${r.id.slice(0, 12)}</span></td>
     <td><span class="st ${r.status}" title="${esc(r.error || '')}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
-    <td class="trig">${esc(r.trigger || 'manual')}</td>
+    <td class="trig">${r.trigger === 'step' ? `only ${esc(parse(r.trigger_payload).step)}` : esc(r.trigger || 'manual')}</td>
     <td class="rundur">${queued ? 'queued' : fmtDur(Math.max(0, (Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.started_at || r.created_at)))}</td>
     <td>${stamp(r.started_at || r.created_at)}</td>
     <td title="${stamp(r.finished_at)}">${r.finished_at ? ago(r.finished_at) : '—'}</td>
@@ -486,7 +487,7 @@ async function viewRun(id) {
   if (localStorage['qf.runlogW']) $('#runlog').style.width = localStorage['qf.runlogW'];
   $('#runlog').addEventListener('click', async e => {  // delegated — survives shell() rewrites
     if (e.target.closest('#lh-golive')) { goLive(); return; }
-    if (e.target.closest('#hdr-again')) { runFlow(flowId); return; }
+    if (e.target.closest('#hdr-again')) { runFlow(flowId, onlyStep); return; }
     if (!e.target.closest('#hdr-stop')) return;
     if (await askConfirm({ title: 'stop run?', ok: '■ stop',
       msg: `Kills run <b>${esc(id)}</b> — the running node's process group is terminated, remaining nodes are skipped.` })) {
@@ -531,7 +532,7 @@ async function viewRun(id) {
       ? (sel.id === pinned ? goLive() : pin(sel.id))   // re-click pinned node = back to live
       : goLive() });
 
-  let flowId = '', artifacts = null;
+  let flowId = '', onlyStep = null, artifacts = null;
   let flowSpec = null, pinned = null, stick = true, hdr = '';
   let runStart = 0, runEnd = 0;      // run window for the header timer
   let focus = null, runDone = false, liveNid = null;  // trace tail state
@@ -701,6 +702,7 @@ async function viewRun(id) {
     const d = await api.get(`/api/runs/${id}`);
     if (!authOk || stale() || !d.run) return;
     flowId = d.run.flow_id;
+    if (d.run.trigger === 'step') onlyStep = parse(d.run.trigger_payload).step;
     if (!flowSpec) {
       flowSpec = JSON.parse(d.run.spec_json || '{}');
       g.loadSpec({ nodes: flowSpec.nodes || [], edges: flowSpec.edges || [] });
@@ -744,8 +746,8 @@ async function viewRun(id) {
     const focusDur = focusRun ? ` · running ${fmtDur(Date.now() - startedAt[focus])}`
       : (durOf[focus] != null ? ` · took ${fmtDur(durOf[focus] * 1000)}` : '');
     const cur = focus ? `<span class="lh-focus">${pinned ? 'pinned' : 'watching'} <b style="color:${ncol(focus)}">${esc(focus)}</b>${focusDur}</span>` : '';
-    const stopBtn = done ? `<button class="go lh-stop" id="hdr-again" title="run this flow again">↻ again</button>` : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
-    const fname = d.run.flow_name || d.run.flow_id;
+    const stopBtn = done ? `<button class="go lh-stop" id="hdr-again" title="${onlyStep ? `run only ${esc(onlyStep)} again` : 'run this flow again'}">↻ again</button>` : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
+    const fname = (d.run.flow_name || d.run.flow_id) + (onlyStep ? ` · only ${onlyStep}` : '');
     if (!load.named) { load.named = true; setNav('runs', `run <b>${esc(fname)}</b>`); }
     const subSt = done
       ? `<span class="lh-subst ${d.run.status}">${d.run.status}</span>`
@@ -949,36 +951,51 @@ async function viewEditor(fid) {
   if (!authOk || stale()) return;
   if (!d.flow) {
     $('#page').innerHTML = `<div class="screen"><h1>${esc(fid)}</h1><p class="err">${(d.errors || [d.error || 'not found']).map(esc).join('<br>')}</p>
-      ${d.yaml ? `<p class="muted">The canvas can't draw a spec it can't parse. Fix it with <code>qflow edit ${esc(fid)}</code> and reload.</p><pre class="yaml">${esc(d.yaml)}</pre>` : ''}</div>`;
+      ${d.yaml ? `<p class="muted">The canvas can't draw this until it parses. Fix the text here, or with <code>qflow edit ${esc(fid)}</code>.</p>
+        <textarea class="yaml" id="fix-yaml" spellcheck="false" aria-label="flow yaml">${esc(d.yaml)}</textarea>
+        <div class="row"><button class="primary" id="fix-save">save</button> <span class="err" id="fix-err"></span></div>` : ''}</div>`;
+    if (d.yaml) $('#fix-save').onclick = async () => {
+      const r = await api.put(`/api/flows/${fid}`, { yaml: $('#fix-yaml').value });
+      if (r.data.ok) route(); else $('#fix-err').textContent = (r.data.errors || [r.data.error || 'save failed']).join(' · ');
+    };
     return;
   }
   const flow = d.flow;
+  let rev = d.rev;
+  flow.triggers = flow.triggers || [];
+  flow.notify = flow.notify || {};
+  // everything the editor needs, before anything is clickable
+  const [all, lib, sec, left] = await Promise.all(['flows', 'steps', 'secrets', `flows/${fid}/files`].map(u => api.get(`/api/${u}`)));
+  if (!authOk || stale()) return;
+  const otherFlows = (all.flows || []).map(f => f.id).filter(i => i !== flow.id);
+  const library = lib.steps || [], secretNames = sec.secrets || [];
 
   $('#page').innerHTML = `
     <div id="editor">
       <div id="flowbar">
-        <span id="fb-id">${esc(flow.id)}</span>
-        <div id="flow-props"></div>
+        <input id="f-name" value="${esc(flow.name)}" aria-label="flow name" title="flow name">
+        <span id="fb-id" title="id, for the CLI and the API">${esc(flow.id)}</span>
         <span class="fb-gap"></span>
+        <button class="quiet" id="issues" hidden></button>
+        <span class="status" id="vstatus" role="status">saved</span>
         <button class="quiet" id="undo" title="undo — ctrl z" aria-label="undo">↶</button>
         <button class="quiet" id="redo" title="redo — ctrl shift z" aria-label="redo">↷</button>
         <button class="quiet" id="tidy" title="tidy layout — l">tidy</button>
-        <button class="primary" id="save">save</button>
-        <button class="go" id="run">▶ run</button>
-        <span class="status${d.errors?.length ? ' err' : ''}" id="vstatus">${d.errors?.length ? 'invalid' : 'unchanged'}</span>
+        <button class="primary" id="save" title="ctrl s">save</button>
+        <button class="go" id="run" title="save and run the whole flow">▶ run</button>
       </div>
       <div id="blocksbar">
-        <button class="go" id="quants-fold"><span class="caret">▾</span>quants</button><div id="pal-models"></div>
-        <span class="blk-lab">nodes</span>
-        <div class="pal-item" data-new="script">≡ script<div class="sub">shell</div></div>
-        <div class="pal-item" data-new="notify">◔ notify<div class="sub">send a ping</div></div>
-        <div class="pal-item" data-new="fork">▬ fork<div class="sub">fan out</div></div>
-        <div class="pal-item" data-new="join">▬ join<div class="sub">reconverge</div></div>
+        <button class="go" id="add-step" title="add the next step — a">+ add step</button>
+        <div class="pal-item" role="button" tabindex="0" data-new="script" title="click to add, or drag onto a wire">≡ script<div class="sub">shell</div></div>
+        <div class="pal-item" role="button" tabindex="0" data-new="agent" title="click to add, or drag onto a wire">⟩ agent<div class="sub">local model</div></div>
+        <div class="pal-item" role="button" tabindex="0" data-new="notify" title="click to add, or drag onto a wire">◔ notify<div class="sub">send a ping</div></div>
+        <div class="pal-item" role="button" tabindex="0" data-new="parallel" title="click to add, or drag onto a wire">∥ parallel<div class="sub">at the same time</div></div>
+        <button class="quiet" id="quants-fold"><span class="caret">▾</span>models</button><div id="pal-models"></div>
         <div id="pull-zone"></div>
       </div>
       <div id="ed-main">
-        <div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg></div>
-        <aside id="props"><div class="rsz" title="drag to resize"></div><h4>properties</h4><div id="pbody" class="muted">select a node</div></aside>
+        <div id="canvas-wrap"><svg id="canvas"></svg><svg id="minimap"></svg><div id="isslist" hidden></div></div>
+        <aside id="props"><div class="rsz" title="drag to resize"></div><div id="pbody"></div></aside>
       </div>
     </div>`;
     const propsEl = $('#props'), prsz = $('#props .rsz');
@@ -995,59 +1012,240 @@ async function viewEditor(fid) {
       }, { once: true });
     };
 
+  // Graph calls its ends __start/__end, everyone else start/end
+  const pub = id => id === '__start' ? 'start' : id === '__end' ? 'end' : id;
+  const place = at => Object.fromEntries(Object.entries(at).map(([k, v]) => [k, Array.isArray(v) ? v.map(pub) : pub(v)]));
   const g = new Graph($('#canvas'), {
     onSelect: sel => paintProps(sel),
-    onChange: () => { if (loaded) { touch(); record(); } },
+    onChange: () => { if (loaded) { touch(); record(); check(); } },
+    onConnect: (a, b) => edit({ op: 'connect', from: pub(a), to: pub(b) }),
+    onPick: (at, pos) => pick(place(at), pos),
+    onSplice: (node, a, b) => edit({ op: 'move', node, at: { between: [pub(a), pub(b)] } }, { place: true }),
   });
   let loaded = false;
   const touch = () => {
     dirty = true;
-    const vs = $('#vstatus'); vs.textContent = '● modified'; vs.className = 'status mod'; $('#save').disabled = false;
+    const vs = $('#vstatus'); vs.textContent = '● not saved'; vs.className = 'status mod'; $('#save').disabled = false;
   };
   // undo — snapshots of the whole document; a spec is a few KB
   const past = [], future = [];
-  const snap = () => JSON.stringify({ g: g.toSpec(), t: flow.triggers, n: flow.notify, d: flow.description });
+  const snap = () => JSON.stringify({ g: g.toSpec(), m: { triggers: flow.triggers, notify: flow.notify,
+    description: flow.description, name: flow.name, vram_gb: flow.vram_gb, on_fail: flow.on_fail } });
   let now = '';
-  const record = debounce(() => {
+  const remember = () => {
     const s = snap();
     if (s === now) return;
     past.push(now); if (past.length > 100) past.shift();
     future.length = 0; now = s; paintUndo();
-  }, 180);
+  };
+  const record = debounce(remember, 180);
   const paintUndo = () => { if ($('#undo')) { $('#undo').disabled = !past.length; $('#redo').disabled = !future.length; } };
+  const redraw = (spec, focus) => {   // same camera, new document
+    const view = g.view, fitted = g._fitted;
+    loaded = false;
+    g.sel = null; g.loadSpec(spec, { keepView: true }); g.view = view;
+    if (focus && g.nodes.has(focus)) g.sel = { type: 'node', id: focus };
+    if (fitted) g.fitOr(g.sel?.id); else if (g.sel) g.reveal(focus);
+    $('#f-name').value = flow.name;
+    paintDeco(); paintProps(g.sel); g.render();
+    loaded = true;
+  };
   const travel = (from, to) => {
+    remember();                       // an edit still inside the debounce window
     if (!from.length) return;
     to.push(now); now = from.pop();
-    const s = JSON.parse(now), view = g.view;
-    flow.triggers = s.t; flow.notify = s.n; flow.description = s.d;
-    loaded = false;
-    g.sel = null; g.loadSpec(s.g); g.view = view; paintDeco(); paintProps(null); g.render();
-    loaded = true; touch(); paintUndo();
+    const s = JSON.parse(now);
+    Object.assign(flow, { vram_gb: null }, s.m);
+    redraw(s.g); touch(); check(); paintUndo();
   };
   const tidy = () => { g.autoLayout(); g.onChange(); };
+
+  // Every change of shape is one edit from qflow/edit.py, applied by the
+  // daemon to what is on screen. One at a time; typing in between is kept.
+  const commit = () => { if (document.activeElement?.closest?.('#props,#f-name')) document.activeElement.blur(); };
+  let line = Promise.resolve(null);
+  const edit = (op, { write = false, place = false } = {}) => line = line.then(async () => {
+    commit();
+    for (let i = 0; i < 5; i++) {
+      const was = snap();
+      const { data } = await api.post('/api/flows/edit', { flow: { id: flow.id, ...g.toSpec() }, op });
+      if (stale()) return null;
+      if (!data.flow) { toast(data.error || 'that edit failed', 'err'); return null; }
+      if (snap() !== was) continue;
+      if (op.op === 'rename' && data.focus !== op.node)
+        for (const m of [g.state, tries, files]) if (m[op.node]) { m[data.focus] = m[op.node]; delete m[op.node]; }
+      remember();
+      if (place) for (const n of data.flow.nodes) if (n.id === data.focus) { delete n.x; delete n.y; }   // make room for it
+      redraw(data.flow, data.focus); touch(); remember(); check();
+      if (write && !matchMedia('(pointer: coarse)').matches) { const f = $('#p-run,#p-prompt,#p-message'); f?.focus(); f?.select(); }
+      return data.focus;
+    }
+    return null;
+  }).catch(e => { console.error(e); return null; });
+
+  // ---- adding: one picker, whatever gesture asked for it
+  const ICON = { script: '≡', agent: '⟩', notify: '◔', fork: '∥' };
+  const nextTo = () => {              // where "add" lands: after the selection, else at the end
+    if (g.sel?.type === 'edge') return { between: [pub(g.sel.a), pub(g.sel.b)] };
+    const id = g.sel?.type === 'node' && g.sel.id;
+    return id && id !== '__end' ? { after: pub(id) } : {};
+  };
+  const add = (step, at, pos, set) => edit({ op: 'add', step, at, set,
+    ...(pos ? { x: pos.x, y: pos.y - 38 } : {}) }, { write: true });
+  const pick = (at, pos) => palette(() => [
+    ...library.filter(s => !at.beside || s.id !== 'parallel').map(s =>
+      ({ icon: ICON[s.kind], label: s.name, hint: s.hint, deep: true, run: () => add(s.id, at, pos) })),
+    ...models.map(m => ({ icon: '⟩', label: `Ask an agent on ${m.name}`, hint: `${m.footprint_gb} GiB`,
+      run: () => add('agent', at, pos, { model: `ollama/${m.name}` }) })),
+  ], { title: 'add a step', ask: at.beside ? `what should run alongside ${at.beside}?`
+    : at.between ? `what comes between ${at.between.join(' and ')}?`
+    : at.after || at.from ? `what comes after ${at.after || at.from}?` : 'what comes last?' });
+  const remove = sel => {
+    if (!sel || ['__start', '__end'].includes(sel.id)) return;   // terminals stay
+    if (sel.type === 'node') edit({ op: 'remove', node: sel.id });
+    else edit({ op: 'disconnect', from: pub(sel.a), to: pub(sel.b) });
+  };
+
+  // ---- problems: checked while you work, shown where they are
+  let problems = [];
+  const check = debounce(async () => {
+    const was = snap();
+    const { data } = await api.post('/api/flows/validate', { flow: fullSpec() });
+    if (stale() || was !== snap() || !data.problems) return;
+    problems = data.problems;
+    const marks = {};
+    for (const p of problems) if (p.node) {
+      const m = marks[p.node] ??= { level: p.level, text: p.msg };
+      if (m.text !== p.msg) m.text += `\n${p.msg}`;
+    }
+    g.setMarks(marks);
+    paintIssues();
+  }, 300);
+  const issueRow = (p, i) => `<div class="iss ${p.level}">
+    <button class="iss-t" data-iss="${i}">${p.node ? `<b>${esc(p.node)}</b> ` : ''}${esc(p.msg)}</button>
+    ${p.fix ? `<button class="go sm" data-fix="${i}">${esc(p.fix.label)}</button>` : ''}</div>`;
+  function paintIssues() {
+    const n = problems.length, bad = problems.filter(p => p.level === 'error').length, b = $('#issues');
+    b.hidden = !n; b.className = `quiet ${bad ? 'err' : 'mod'}`;
+    b.textContent = bad ? `${bad} to fix` : `${n} hint${n > 1 ? 's' : ''}`;
+    b.title = bad ? 'the flow can\'t be saved or run until this is fixed' : 'worth a look';
+    $('#isslist').innerHTML = problems.map(issueRow).join('');
+    if (!n) $('#isslist').hidden = true;
+    const mine = $('#p-issues');
+    if (mine) mine.innerHTML = problems.map((p, i) => p.node === g.sel?.id ? issueRow({ ...p, node: null }, i) : '').join('');
+  }
+  $('#issues').onclick = () => { $('#isslist').hidden = !$('#isslist').hidden; };
+  $('#ed-main').addEventListener('click', e => {
+    const fix = e.target.closest('[data-fix]'), go = e.target.closest('[data-iss]');
+    if (fix) edit(problems[+fix.dataset.fix].fix.op);
+    const node = go && problems[+go.dataset.iss].node;
+    if (node && g.nodes.has(node)) { g.sel = { type: 'node', id: node }; g.reveal(node); g.render(); paintProps(g.sel); }
+  });
+
+  // ---- trying one step
+  const tries = {};                   // step -> {run, status, lines, files, missing, dur}
+  let files = left.steps || {};
+  const loadFiles = async () => { files = (await api.get(`/api/flows/${flow.id}/files`)).steps || {}; };
+  async function tryStep(id) {
+    commit(); await line;
+    if (!g.nodes.has(id) || tries[id]?.live) return;
+    if (dirty && !await save()) return;
+    const { data } = await api.post(`/api/flows/${flow.id}/run`, { step: id });
+    if (stale()) return;
+    if (!data.run_id) { toast(data.error || (data.errors || ['could not start'])[0], 'err'); return; }
+    const t = tries[id] = { step: id, run: data.run_id, live: true, status: 'pending', lines: [], files: [], missing: [] };
+    while (!stale()) {
+      const [d, log] = await Promise.all([api.get(`/api/runs/${t.run}`), api.get(`/api/runs/${t.run}/logs/${id}?offset=0`)]);
+      if (stale()) return;
+      const was = t.status;
+      t.status = d.run?.status || t.status;
+      t.lines = (log.lines || []).slice(3);         // the header: command, cwd, blank
+      t.missing = d.status?.missing || [];
+      t.dur = d.status?.nodes?.[id]?.duration_s;
+      t.error = d.run?.error;
+      t.live = ['pending', 'running'].includes(t.status);
+      const name = Object.keys(tries).find(k => tries[k] === t);   // it may have been renamed
+      if (!name) return;
+      if (!t.live) {
+        await loadFiles();
+        if (stale()) return;
+        t.files = files[id]?.run === t.run ? files[id].files : [];
+        if (name !== id && files[id]) { files[name] = files[id]; delete files[id]; }
+      }
+      if (was !== t.status) g.setNodeState(name, t.status === 'completed' ? 'done' : t.status);
+      if (g.sel?.id === name) { paintTry(name); if (!t.live) paintSources(name); }
+      if (!t.live) return;
+      await new Promise(r => setTimeout(r, 450));
+    }
+  }
+  function paintTry(id) {
+    const box = $('#tryout'), t = tries[id];
+    if (!box) return;
+    const b = $('#try'); b.disabled = false;
+    b.textContent = t?.live ? '■ stop' : t ? '▶ try again' : '▶ try this step';
+    if (!t) { box.innerHTML = ''; return; }
+    const pre = box.querySelector('pre'), pinned = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    const text = t.lines.slice(-400).join('\n').replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
+    const word = { pending: 'waiting for its turn', running: 'running', completed: 'worked', failed: 'failed', aborted: 'stopped', cancelled: 'cancelled' }[t.status] || t.status;
+    box.innerHTML = `<div class="try-h"><span class="st ${t.status}">${word}</span>${t.dur != null && !t.live ? `<span class="muted">${fmtDur(t.dur * 1000)}</span>` : ''}
+        <a href="#/run/${t.run}">full log</a></div>
+      ${t.missing.length ? `<div class="iss warn">it had no files from ${t.missing.map(m => `<button class="lnk" data-try="${esc(m)}">${esc(m)}</button>`).join(', ')}: try ${t.missing.length > 1 ? 'those' : 'that one'} first</div>` : ''}
+      ${text || !t.live ? `<pre>${esc(text) || '<span class="muted">no output</span>'}</pre>` : ''}
+      ${t.files.map(f => `<a class="try-f" target="_blank" rel="noopener" href="/api/runs/${t.run}/artifacts/${[t.step, ...f.path.split('/')].map(encodeURIComponent).join('/')}">${esc(f.path)} <em>${fmtSize(f.size)}</em></a>`).join('')}`;
+    const np = box.querySelector('pre'); if (np && pinned) np.scrollTop = np.scrollHeight;
+    box.querySelectorAll('[data-try]').forEach(x => x.onclick = () => {
+      g.sel = { type: 'node', id: x.dataset.try }; g.reveal(x.dataset.try); g.render(); paintProps(g.sel); tryStep(x.dataset.try); });
+  }
+  // files a step can read: seen last time, declared, or written by name in its script
+  const leaves = id => {
+    const n = g.nodes.get(id), seen = (files[id]?.files || []).map(f => f.path);
+    const named = [...String(n?.props.run || '').matchAll(/\$\{?QFLOW_ARTIFACTS\}?"?\/([\w.-]+)/g)].map(m => m[1]);
+    const kept = (n?.props.produces || []).map(x => x.split('/').pop());
+    return [...new Set([...seen, ...named, ...kept])];
+  };
+  function paintSources(id) {
+    const box = $('#p-src'), n = g.nodes.get(id);
+    if (!box || !n) return;
+    const quote = n.kind === 'script' ? '"' : '';
+    const src = g.before(id).filter(i => g.nodes.get(i).kind !== 'notify').slice(0, 6).flatMap(i => {
+      const l = leaves(i);
+      return l.length ? l.slice(0, 8).map(f => [`${i}/${f}`, `${quote}$QFLOW_RUN_DIR/artifacts/${i}/${f}${quote}`])
+        : [[`${i}/…`, `${quote}$QFLOW_RUN_DIR/artifacts/${i}/${quote}`]];
+    });
+    box.innerHTML = (src.length ? `<label>use a file from an earlier step</label><div class="chips">${src.map(([l, t]) =>
+      `<button class="chip" data-ins="${esc(t)}" title="insert ${esc(t)}">${esc(l)}</button>`).join('')}</div>` : '')
+      + (n.kind === 'script' ? `<label>leave a file for later steps</label><div class="chips">
+        <button class="chip" data-ins='"$QFLOW_ARTIFACTS/result.txt"' data-sel="result.txt" title="files written here show up as artifacts">$QFLOW_ARTIFACTS/…</button></div>` : '');
+    box.querySelectorAll('[data-ins]').forEach(b => {
+      b.onmousedown = e => e.preventDefault();      // keep the caret where it is
+      b.onclick = () => {
+        const ta = $('#p-run,#p-prompt'), t = b.dataset.ins, at = ta.selectionStart;
+        ta.focus(); ta.setRangeText(t, at, ta.selectionEnd, 'end');
+        if (b.dataset.sel) { const i = at + t.indexOf(b.dataset.sel); ta.setSelectionRange(i, i + b.dataset.sel.length); }
+        ta.dispatchEvent(new Event('input')); ta.dispatchEvent(new Event('change'));
+      };
+    });
+  }
+
   g.loadSpec(flow);
-  g.fitView();
-  flow.triggers = flow.triggers || [];
-  flow.notify = flow.notify || {};
-  const otherFlows = (await api.get('/api/flows')).flows?.map(f => f.id).filter(i => i !== flow.id) || [];
-  if (stale()) return;
   const trigLabel = t => t.enabled === false ? `${TRIG_GLYPH[t.kind] || '•'} off`
     : ({ cron: `◷ ${t.expr || ''}`, file: `⛁ ${(t.globs || []).join(',')}`,
          flow: `⇄ ${t.flow || ''}:${t.status || '*'}`, webhook: `⟐ ${t.name || ''}` })[t.kind] || t.kind;
   const paintDeco = () => {
-    g.setDecor('start', (flow.triggers || []).map(trigLabel));
-    g.setDecor('end', (flow.notify?.channels || []).map(c =>
-      `◔ ${c.type} ${(flow.notify.on || []).join('/')}`));
+    // an empty end says what it is for
+    g.setDecor('start', flow.triggers?.length ? flow.triggers.map(trigLabel) : ['+ schedule']);
+    g.setDecor('end', flow.notify?.channels?.length ? flow.notify.channels.map(c =>
+      `◔ ${c.type} ${(flow.notify.on || []).join('/')}`) : ['+ notify me']);
   };
   paintDeco();
-  paintFlowProps(flow);
+  g.fitView();                        // now that the chips are known
   paintPalette();
-  paintProps(null);
   $('#save').disabled = true;  // unchanged until first edit
-  now = snap(); loaded = true; paintUndo();
   $('#undo').onclick = () => travel(past, future);
   $('#redo').onclick = () => travel(future, past);
   $('#tidy').onclick = tidy;
+  $('#add-step').onclick = () => pick(nextTo());
+  $('#f-name').oninput = () => { flow.name = $('#f-name').value || flow.id; g.onChange(); };
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
 
@@ -1060,12 +1258,11 @@ async function viewEditor(fid) {
   foldBtn.onclick = () => setFold(!bb.classList.contains('qf-folded'));
   try { setFold(localStorage.getItem('qf.quantsFolded') !== '0'); } catch {}
 
-  let uid = 0;
   function paintPalette() {
     const pm = $('#pal-models');
     pm.innerHTML = models.length ? '' : '<div class="muted" style="font-size:11px">ollama unreachable</div>';
     for (const m of models) {
-      const it = el('div', 'pal-item');
+      const it = el('div', 'pal-item'); it.tabIndex = 0; it.setAttribute('role', 'button');
       it.dataset.new = 'agent';
       it.dataset.model = m.name;
       it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb} GiB</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
@@ -1088,42 +1285,44 @@ async function viewEditor(fid) {
       $('#pull-name').value = '';
       pollPulls();
     };
+    // click: next step after the selection. drag: onto a wire, or anywhere.
     document.querySelectorAll('.pal-item').forEach(item => {
-      item.addEventListener('pointerdown', ev => {
+      const set = item.dataset.model ? { model: `ollama/${item.dataset.model}` } : undefined;
+      item.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); add(item.dataset.new, nextTo(), null, set); } };
+      item.onpointerdown = ev => {
+        if (ev.button !== 0) return;
         ev.preventDefault();
-        const ghost = item.cloneNode(true);
-        ghost.style.cssText = 'position:fixed;z-index:99;opacity:.7;pointer-events:none;width:190px';
-        document.body.appendChild(ghost);
-        const move = e2 => { ghost.style.left = e2.clientX - 95 + 'px'; ghost.style.top = e2.clientY - 18 + 'px'; };
-        move(ev);
+        let ghost = null, onto = null;
+        const over = e2 => { const r = $('#canvas').getBoundingClientRect();
+          return e2.clientX > r.left && e2.clientX < r.right && e2.clientY > r.top && e2.clientY < r.bottom; };
+        const move = e2 => {
+          if (!ghost) {
+            if (Math.hypot(e2.clientX - ev.clientX, e2.clientY - ev.clientY) < 7) return;
+            ghost = item.cloneNode(true);
+            ghost.style.cssText = 'position:fixed;z-index:99;opacity:.7;pointer-events:none';
+            document.body.appendChild(ghost);
+          }
+          ghost.style.left = e2.clientX - 60 + 'px'; ghost.style.top = e2.clientY - 18 + 'px';
+          onto = over(e2) ? g.wireAt(e2.clientX, e2.clientY) : null;
+          g.aimWire(onto);
+        };
         const up = e2 => {
-          ghost.remove();
+          ghost?.remove(); g.aim(null);
           window.removeEventListener('pointermove', move);
           window.removeEventListener('pointerup', up);
-          const r = $('#canvas').getBoundingClientRect();
-          if (e2.clientX < r.left || e2.clientX > r.right || e2.clientY < r.top || e2.clientY > r.bottom) return;
-          const p = { x: (e2.clientX - r.left - g.view.tx) / g.view.s - 88, y: (e2.clientY - r.top - g.view.ty) / g.view.s - 29 };
-          const kind = item.dataset.new;
-          const id = `${kind === 'agent' ? 'quant' : kind}-${++uid}${Date.now() % 1000}`;
-          g.addNode(id, kind, Math.round(p.x), Math.round(p.y),
-            kind === 'agent' ? { model: item.dataset.model, prompt: '' } :
-            kind === 'script' ? { run: 'echo hello' } :
-            kind === 'notify' ? { channel: 'desktop', message: 'reached {node}' } : {});
-          g.sel = { type: 'node', id }; paintProps(g.sel); g.render();
+          window.removeEventListener('pointercancel', up);
+          if (e2.type === 'pointercancel' || stale()) return;
+          if (!ghost) { add(item.dataset.new, nextTo(), null, set); return; }
+          if (!over(e2)) return;
+          if (onto) { add(item.dataset.new, { between: [pub(onto.a), pub(onto.b)] }, null, set); return; }
+          const p = g._evPos(e2);
+          add(item.dataset.new, item.dataset.new === 'parallel' ? {} : false, item.dataset.new === 'parallel' ? null : { x: p.x - 88, y: p.y }, set);
         };
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
-      });
+        window.addEventListener('pointercancel', up);
+      };
     });
-  }
-
-  function paintFlowProps(f) {
-    $('#flow-props').innerHTML = `
-      <label class="fb-f">name <input id="f-name" value="${esc(f.name)}"></label>
-      <label class="fb-f">vram <input id="f-vram" type="number" value="${f.vram_gb || ''}" placeholder="auto" title="vram_gb budget, empty = auto"></label>
-      <label class="fb-f">on_fail <select id="f-onfail"><option>stop</option><option ${f.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></label>
-      <span class="fb-hint" title="triggers live on the ● start terminal · notifications on the ◎ end terminal">◷→● ◔→◎</span>`;
-    $('#flow-props').onchange = () => g.onChange();
   }
 
   // ---------------- trigger editor (on the ● start terminal) --------------
@@ -1187,8 +1386,8 @@ async function viewEditor(fid) {
   function paintTrigProps(pb) {
     pb.className = '';
     const trigs = flow.triggers;
-    pb.innerHTML = `<div class="term-tag">● start terminal — triggers launch this flow</div>
-      <div class="field"><label>triggers</label>
+    pb.innerHTML = `<div class="p-head"><b>What starts this flow</b><span>start</span></div>
+      <div class="field">
       <div id="trows">${trigs.length ? trigs.map((t, i) => `
         <div class="trow"><div class="trow-h">
           <span class="tgl">${TRIG_GLYPH[t.kind] || '•'}</span><b>${esc(t.kind)}</b>
@@ -1196,12 +1395,12 @@ async function viewEditor(fid) {
           <button class="go danger sm" data-del="${i}">✕</button></div>
           ${trigFields(t, i)}
           <div class="trow-f"><label>cooldown s — ignore fires for this long after one launches</label><input data-i="${i}" data-f="cooldown_s" type="number" min="0" value="${t.cooldown_s ?? 0}"></div>
-        </div>`).join('') : '<div class="muted">manual launch only — add a trigger below</div>'}</div>
+        </div>`).join('') : '<div class="muted">Only you, with ▶ run. Add a way to start it by itself:</div>'}</div>
       <div class="tadd">
-        ${[['cron', '◷ cron'], ['file', '⛁ file watch'], ['flow', '⇄ flow event'], ['webhook', '⟐ webhook']]
+        ${[['cron', '◷ at a time'], ['file', '⛁ when files change'], ['flow', '⇄ after another flow'], ['webhook', '⟐ from a URL']]
           .map(([k, l]) => `<button class="go" data-add="${k}">${l}</button>`).join('')}
       </div></div>
-      <div class="muted small" style="margin-top:8px">runs queue — a fired trigger while busy merges (same flow can't stack)</div>`;
+      <div class="muted small" style="margin-top:8px">Runs wait in one queue. If this flow is already waiting or running, a second start is skipped.</div>`;
     const defaults = {
       cron: { kind: 'cron', expr: '0 7 * * *', _mode: 'day' },
       file: { kind: 'file', globs: [], debounce_s: 5 },
@@ -1281,28 +1480,28 @@ async function viewEditor(fid) {
     const nfy = flow.notify;
     nfy.on = nfy.on || ['failed'];
     nfy.channels = nfy.channels || [];
-    pb.innerHTML = `<div class="term-tag">◎ end terminal — notifications about the run</div>
-      <div class="field"><label>notify when</label><div class="chips">
+    pb.innerHTML = `<div class="p-head"><b>Who hears when it ends</b><span>end</span></div>
+      <div class="field"><label>tell me when the run is</label><div class="chips">
         ${['completed', 'failed', 'aborted'].map(s =>
-          `<span class="chip ${nfy.on.includes(s) ? 'on' : ''}" data-on="${s}">${s}</span>`).join('')}
+          `<button class="chip ${nfy.on.includes(s) ? 'on' : ''}" aria-pressed="${nfy.on.includes(s)}" data-on="${s}">${s}</button>`).join('')}
       </div></div>
-      <div class="field"><label>channels</label>
+      <div class="field"><label>by</label>
       <div id="crows">${nfy.channels.length ? nfy.channels.map((c, i) => `
         <div class="trow"><div class="trow-h"><b>${esc(c.type)}</b>
           <button class="go danger sm" data-cdel="${i}">✕</button></div>
-          ${chanFields(c, i)}</div>`).join('') : '<div class="muted">no channels — the run ends silently</div>'}</div>
+          ${chanFields(c, i)}</div>`).join('') : '<div class="muted">Nobody: the run ends silently. Pick a way:</div>'}</div>
       <div class="tadd">
-        ${['desktop', 'webhook', 'smtp', 'command'].map(t => `<button class="go" data-cadd="${t}">${t}</button>`).join('')}
+        ${[['desktop', 'desktop'], ['webhook', 'webhook / phone'], ['smtp', 'email'], ['command', 'command']].map(([t, l]) => `<button class="go" data-cadd="${t}">${l}</button>`).join('')}
       </div></div>
-      <div class="field"><label>message template</label><input id="nf-msg" value="${esc(nfy.message || '')}" placeholder="{flow_name} → {status} ({error}) — blank = auto"></div>
-      <div class="muted small" style="margin-top:8px">sent by the daemon — SMTP passwords come from secrets.toml names, never the spec. Mid-flow pings: use a ◔ notify node instead.</div>
+      <div class="field"><label>message</label><input id="nf-msg" value="${esc(nfy.message || '')}" placeholder="{flow_name} → {status} ({error}) — blank = auto"></div>
+      <div class="muted small" style="margin-top:8px">To send something halfway through, add a ◔ notify step instead.</div>
       <datalist id="secnames"></datalist>`;
     api.get('/api/secrets').then(r =>
       $('#secnames').innerHTML = (r.secrets || []).map(s => `<option value="${esc(s)}">`).join(''));
     pb.querySelectorAll('[data-on]').forEach(c => c.onclick = () => {
       const s = c.dataset.on;
       nfy.on = nfy.on.includes(s) ? nfy.on.filter(x => x !== s) : [...nfy.on, s];
-      c.classList.toggle('on'); paintDeco(); g.onChange();
+      c.classList.toggle('on'); c.setAttribute('aria-pressed', nfy.on.includes(s)); paintDeco(); g.onChange();
     });
     pb.querySelectorAll('[data-cadd]').forEach(b => b.onclick = () => {
       nfy.channels.push({ type: b.dataset.cadd });
@@ -1319,219 +1518,239 @@ async function viewEditor(fid) {
     $('#nf-msg').onchange = () => { nfy.message = $('#nf-msg').value; g.onChange(); };
   }
 
+  // ---------------- step panel: what it does first, the rest on demand ------
+  const seg = (id, on, opts) => `<div class="seg" id="${id}" role="group">${opts.map(([v, l, t]) =>
+    `<button data-v="${v}" class="${v === on ? 'on' : ''}" aria-pressed="${v === on}" title="${esc(t || '')}">${l}</button>`).join('')}</div>`;
+  const bindSeg = (id, fn) => $(`#${id}`)?.addEventListener('click', e => {
+    const b = e.target.closest('[data-v]'); if (!b) return;
+    b.parentNode.querySelectorAll('button').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-pressed', x === b); });
+    fn(b.dataset.v);
+  });
+  const head = (n, word) => `<div class="p-head"><input id="p-id" value="${esc(n.id)}" aria-label="step name" title="name — also the folder its files go to" spellcheck="false"><span>${word}</span></div>
+    <div id="p-issues"></div>`;
+  const tail = `<div class="actions"><button class="quiet" id="dup-node" title="ctrl d">duplicate</button><button class="quiet bad" id="del-node" title="del">delete</button></div>`;
+  const csv = v => v.split(',').map(x => x.trim()).filter(Boolean);
+  let moreOpen = false;
+
+  function bindStep(n) {
+    $('#p-id').onchange = () => { const to = $('#p-id').value.trim(); if (to && to !== n.id) edit({ op: 'rename', node: n.id, to }); else $('#p-id').value = n.id; };
+    $('#del-node').onclick = () => remove({ type: 'node', id: n.id });
+    const dup = $('#dup-node'); if (dup) dup.onclick = () => edit({ op: 'duplicate', node: n.id });
+    paintIssues();
+  }
   function paintProps(sel) {
     const pb = $('#pbody');
-    if (!sel) {  // flow-level view: description (editable) + facts
-      const kinds = {};
-      for (const n of g.nodes.values()) if (n.kind !== 'start' && n.kind !== 'end') kinds[n.kind] = (kinds[n.kind] || 0) + 1;
-      pb.className = 'flowview';
-      pb.innerHTML = `
-        <div class="field"><label>flow</label><div class="fflow">${esc(flow.name)}</div></div>
-        <div class="field fdesc"><label>description</label><textarea id="pf-desc" placeholder="what does this flow do?">${esc(flow.description || '')}</textarea></div>
-        <div class="fmeta">
-          <div><span>id</span><b>${esc(flow.id)}</b></div>
-          <div><span>nodes</span><b>${Object.entries(kinds).map(([k, v]) => `${v} ${k}`).join(' · ') || '0'}</b></div>
-          <div><span>schedule</span><b>${flow.schedule ? esc(flow.schedule) : '—'}</b></div>
-          <div><span>vram</span><b>${flow.vram_gb ? flow.vram_gb + ' GiB' : 'auto'}</b></div>
-          <div><span>on_fail</span><b>${esc(flow.on_fail || 'stop')}</b></div>
-        </div>`;
-      $('#pf-desc').oninput = () => { flow.description = $('#pf-desc').value; g.onChange(); };
+    const n = sel?.type === 'node' && g.nodes.get(sel.id);
+    if (sel?.type === 'edge') {
+      const a = pub(sel.a), b = pub(sel.b);
+      pb.innerHTML = `<div class="p-head"><b>${esc(a)} → ${esc(b)}</b><span>wire</span></div>
+        <p class="muted">${b === 'end' ? `The flow ends after ${esc(a)}.` : a === 'start' ? `${esc(b)} runs first.` : `${esc(b)} runs once ${esc(a)} is finished.`}</p>
+        <div class="actions"><button class="go" id="ins-edge">+ step in between</button><button class="quiet bad" id="del-edge">delete</button></div>`;
+      $('#ins-edge').onclick = () => pick({ between: [a, b] });
+      $('#del-edge').onclick = () => remove(sel);
       return;
     }
-    if (sel.type === 'edge') {
-      pb.className = '';
-      pb.innerHTML = `<div class="field"><label>edge</label><div>${sel.a} → ${sel.b}</div></div>
-        <div class="actions"><button class="go danger" id="del-edge">delete edge</button></div>`;
-      $('#del-edge').onclick = () => { g.removeEdge(sel.a, sel.b); g.sel = null; g.render(); paintProps(null); };
-      return;
-    }
-    const n = g.nodes.get(sel.id);
-    if (!n) { paintProps(null); return; }
-    pb.className = '';
-    const p = n.props;
-    if (n.kind === 'start') { paintTrigProps(pb); return; }
-    if (n.kind === 'end') { paintNfyProps(pb); return; }
+    if (!n) return paintFlow(pb);
+    if (n.kind === 'start') return paintTrigProps(pb);
+    if (n.kind === 'end') return paintNfyProps(pb);
+    if (n.kind === 'fork' || n.kind === 'join') return paintBar(pb, n);
+    const p = n.props, box = p.sandbox || {}, agent = n.kind === 'agent';
     if (n.kind === 'notify') {
-      pb.innerHTML = `
-        <div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
-        <div class="field"><label>channel</label><select id="p-channel">
-          ${['desktop', 'webhook', 'command'].map(c => `<option ${p.channel === c ? 'selected' : ''}>${c}</option>`).join('')}
-        </select></div>
-        <div class="field"><label>message</label><textarea id="p-message" rows="3" placeholder="supports {flow} {run_id} {node} {status} {trigger}">${esc(p.message || '')}</textarea></div>
-        <div class="field" id="nf-url" ${p.channel !== 'webhook' ? 'hidden' : ''}><label>webhook url</label><input id="p-url" value="${esc(p.url || '')}" placeholder="https://ntfy.sh/your-topic"></div>
-        <div class="field" id="nf-run" ${p.channel !== 'command' ? 'hidden' : ''}><label>run</label><input id="p-run" value="${esc(p.run || '')}" placeholder="bash ping.sh — gets QFLOW_* env"></div>
-        <div class="field"><label>on_fail</label><select id="p-onfail">
-          <option ${p.on_fail !== 'stop' ? 'selected' : ''}>continue</option>
-          <option ${p.on_fail === 'stop' ? 'selected' : ''}>stop</option></select></div>
-        <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
-      const applyN = () => {
-        const np = n.props;
-        np.channel = $('#p-channel').value;
-        np.message = $('#p-message').value;
-        np.url = $('#p-url').value; np.run = $('#p-run').value;
-        np.on_fail = $('#p-onfail').value;
-        const nid = $('#p-id').value.trim();
-        rename(n, nid);
-        $('#nf-url').hidden = np.channel !== 'webhook';
-        $('#nf-run').hidden = np.channel !== 'command';
-        g.render(); g.onChange();
-      };
-      pb.querySelectorAll('input,select,textarea').forEach(i => i.onchange = applyN);
-      $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
+      pb.innerHTML = `${head(n, 'notify')}
+        <div class="field"><label>message</label><textarea id="p-message" rows="3" placeholder="{flow_name} reached {node}">${esc(p.message || '')}</textarea>
+          <div class="muted small">{flow_name} {run_id} {node} {trigger} are filled in</div></div>
+        <div class="field"><label>send it</label>${seg('p-chan', p.channel || 'desktop', [['desktop', 'desktop'], ['webhook', 'webhook'], ['command', 'command']])}</div>
+        <div class="field" id="nf-url" ${p.channel !== 'webhook' ? 'hidden' : ''}><label>url</label><input id="p-url" value="${esc(p.url || '')}" placeholder="https://ntfy.sh/your-topic"></div>
+        <div class="field" id="nf-run" ${p.channel !== 'command' ? 'hidden' : ''}><label>command</label><input id="p-run" value="${esc(p.run || '')}" placeholder="bash ping.sh — gets QFLOW_* env"></div>
+        ${tryHtml('sends the notification now')}
+        <div class="field"><label>if it can't be sent</label>${seg('p-onfail', p.on_fail || flow.on_fail || 'stop', [['stop', 'stop the run'], ['continue', 'keep going']])}</div>
+        ${tail}`;
+      const applyN = () => { p.message = $('#p-message').value; p.url = $('#p-url').value; p.run = $('#p-run').value; g.render(); g.onChange(); };
+      pb.querySelectorAll('#p-message,#p-url,#p-run').forEach(i => { i.onchange = applyN; });
+      bindSeg('p-chan', v => { p.channel = v; $('#nf-url').hidden = v !== 'webhook'; $('#nf-run').hidden = v !== 'command'; g.onChange(); });
+      bindSeg('p-onfail', v => { p.on_fail = v; g.onChange(); });
+      bindStep(n); bindTry(n.id);
       return;
     }
-    if (n.kind === 'fork' || n.kind === 'join') {
-      const nchains = (n.props.branches || []).length;
-      pb.innerHTML = `<div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
-        <div class="field"><label>note</label><input id="p-note" value="${esc(p.note || '')}"></div>
-        ${n.kind === 'fork' ? `
-        <div class="field"><label class="chk"><input type="checkbox" id="p-par" ${p.parallel ? 'checked' : ''}> parallel — chains run concurrently (∥)</label>
-          <div class="muted small">${nchains ? `${nchains} declared chains` : 'needs declared <code>branches:</code> in YAML — edge fan-out stays sequential'} — VRAM need sums across chains</div></div>` : ''}
-        <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
-      bindProps(n);
-      const par = $('#p-par');
-      if (par) par.onchange = () => { n.props.parallel = par.checked; g.render(); g.onChange(); };
-      return;
-    }
-    const curModel = p.model || '', stripped = curModel.replace(/^ollama\//, '');
-    const known = models.some(m => m.name === stripped) || !curModel;
-    pb.innerHTML = `
-      <div class="field"><label>id</label><input id="p-id" value="${n.id}"></div>
-      <details class="field dfold"${p.description ? ' open' : ''}>
-        <summary>description</summary>
-        <textarea id="p-desc" rows="3" placeholder="why this node exists, gotchas, notes…">${esc(p.description || '')}</textarea>
-      </details>
-      ${n.kind === 'agent' ? `
+    const stripped = (p.model || '').replace(/^ollama\//, ''), known = !stripped || models.some(m => m.name === stripped);
+    const net = agent ? box.net !== 'none' : box.net === 'full';
+    const set = [p.description && 'description', !agent && p.workdir && 'folder', +p.timeout_min && `${p.timeout_min} min limit`, p.produces?.length && 'files to keep',
+      box.write?.length && 'writable folders', box.env?.length && 'secrets', box.open && 'no sandbox'].filter(Boolean);
+    const folder = `<div class="field"><label>folder it works in</label><input id="p-workdir" value="${esc(p.workdir || '')}" placeholder="${agent ? '~/my-project — where its .opencode lives' : 'an empty folder per run'}"></div>`;
+    pb.innerHTML = `${head(n, agent ? 'agent' : 'script')}
+      ${agent ? `
+        <div class="field"><label for="p-prompt">what should it do?</label><textarea id="p-prompt" rows="6">${esc(p.prompt || '')}</textarea></div>
+        <div id="p-src" class="field"></div>
         <div class="field"><label>model</label><select id="p-model">
-          <option value="">— agent default —</option>
-          ${curModel && !known ? `<option value="${esc(curModel)}" selected>${esc(curModel)} (saved)</option>` : ''}
-          ${models.map(m => `<option value="ollama/${m.name}" ${m.name === stripped ? 'selected' : ''}>ollama/${m.name}</option>`).join('')}
+          <option value="">the agent's own choice</option>
+          ${known ? '' : `<option value="${esc(p.model)}" selected>${esc(stripped)} (not installed here)</option>`}
+          ${models.map(m => `<option value="ollama/${esc(m.name)}" ${m.name === stripped ? 'selected' : ''}>${esc(m.name)} · ${m.footprint_gb} GiB</option>`).join('')}
         </select></div>
-        <div class="field"><label>agent (persona)</label><input id="p-agent" value="${esc(p.agent || '')}"></div>
-        <div class="field"><label>prompt</label><textarea id="p-prompt" rows="4">${esc(p.prompt || '')}</textarea></div>`
-      : `<div class="field"><label>run</label><div class="codeedit"><pre class="code-hl"><code id="p-run-hl"></code></pre><textarea id="p-run" rows="4" spellcheck="false">${esc(p.run || '')}</textarea></div></div>`}
-      <div class="field"><label>workdir — folder the node runs in</label><input id="p-workdir" value="${esc(p.workdir || '')}" placeholder="~/my-project"></div>
-      <div class="field"><label>timeout (min, 0=none)</label><input id="p-timeout" type="number" step="0.5" min="0" value="${p.timeout_min ?? 0}"></div>
-      <div class="field"><label>on_fail — continue absorbs the failure</label><select id="p-onfail">
-        <option ${p.on_fail !== 'continue' ? 'selected' : ''}>stop</option>
-        <option ${p.on_fail === 'continue' ? 'selected' : ''}>continue</option></select></div>
-      <div class="field"><label>produces — files to keep (comma)</label><input id="p-produces" value="${esc((p.produces || []).join(', '))}" placeholder="out.txt, report.md — collected as artifacts"></div>
-      <div class="field"><label>sandbox — exceptions to the lockdown</label><div class="chips">
-        <span class="chip ${p.sandbox?.net === 'full' ? 'on' : ''}" data-sb="net" title="outbound network — default is none">net: full</span>
-        <span class="chip ${p.sandbox?.open ? 'on' : ''}" data-sb="open" title="disable the sandbox entirely — flagged as unsafe">open (unsafe)</span>
-      </div></div>
-      <div class="field"><label>write paths (comma)</label><input id="p-sbwrite" value="${esc((p.sandbox?.write || []).join(', '))}" placeholder="~/backups — extra writable dirs"></div>
-      <div class="field"><label>env names — secrets to inject (comma)</label><input id="p-sbenv" value="${esc((p.sandbox?.env || []).join(', '))}" placeholder="FTP_PASS — names from secrets.toml, never values"></div>
-      <div class="actions"><button class="go danger" id="del-node">delete</button></div>`;
+        <div class="field"><label>persona</label><input id="p-agent" value="${esc(p.agent || '')}" placeholder="opencode agent name, optional"></div>${folder}`
+      : `<div class="field"><label for="p-run">command</label><div class="codeedit"><pre class="code-hl"><code id="p-run-hl"></code></pre><textarea id="p-run" rows="4" spellcheck="false">${esc(p.run || '')}</textarea></div></div>
+        <div id="p-src" class="field"></div>`}
+      ${tryHtml('runs only this one, for real, on the files earlier steps left last time')}
+      <div class="field two"><div><label>if it fails</label>${seg('p-onfail', p.on_fail || flow.on_fail || 'stop', [['stop', 'stop', 'the run ends as failed'], ['continue', 'keep going', 'noted, but the next step still runs']])}</div>
+        <div><label>network</label>${seg('p-net', net ? 'on' : 'off', [['off', 'off'], ['on', 'on']])}</div></div>
+      <details class="field more" ${moreOpen ? 'open' : ''}><summary>more settings${set.length ? ` <em>${esc(set.join(' · '))}</em>` : ''}</summary>
+        <div class="field"><label>description</label><textarea id="p-desc" rows="2" placeholder="why this step exists">${esc(p.description || '')}</textarea></div>
+        ${agent ? '' : folder}
+        <div class="field"><label>time limit, minutes</label><input id="p-timeout" type="number" step="0.5" min="0" value="${p.timeout_min || ''}" placeholder="none"></div>
+        <div class="field"><label>files to keep</label><input id="p-produces" value="${esc((p.produces || []).join(', '))}" placeholder="out.txt, report.md — copied from its folder"></div>
+        <div class="field"><label>folders it may write to</label><input id="p-sbwrite" value="${esc((box.write || []).join(', '))}" placeholder="~/backups — everything else is read-only"></div>
+        <div class="field"><label>secrets it gets</label>${secretNames.length ? `<div class="chips" id="p-secs">${[...new Set([...secretNames, ...(box.env || [])])].map(x =>
+          `<button class="chip ${box.env?.includes(x) ? 'on' : ''}" data-sec="${esc(x)}" aria-pressed="${!!box.env?.includes(x)}">$${esc(x)}</button>`).join('')}</div>` : ''}
+          <input id="p-sbenv" value="${esc((box.env || []).join(', '))}" placeholder="names from secrets.toml, never values" ${secretNames.length ? 'hidden' : ''}></div>
+        <div class="field"><label>sandbox</label>${seg('p-open', box.open ? 'off' : 'on', [['on', 'on'], ['off', 'off (unsafe)', 'the step can read and change anything you can']])}</div>
+      </details>
+      ${tail}`;
 
     const apply = () => {
-      const np = n.props;
-      np.run = $('#p-run')?.value ?? np.run;
-      if (n.kind === 'agent') {
-        np.model = $('#p-model')?.value ?? np.model;
-        np.agent = $('#p-agent')?.value || '';
-        np.prompt = $('#p-prompt')?.value || '';
-      }
-      const dv = $('#p-desc')?.value ?? '';
-      if (dv.trim()) np.description = dv; else delete np.description;
-      np.workdir = $('#p-workdir').value;
-      np.timeout_min = parseFloat($('#p-timeout').value) || 0;
-      np.on_fail = $('#p-onfail').value;
-      np.produces = $('#p-produces').value.split(',').map(s => s.trim()).filter(Boolean);
-      np.sandbox = np.sandbox || {};
-      np.sandbox.write = $('#p-sbwrite').value.split(',').map(s => s.trim()).filter(Boolean);
-      np.sandbox.env = $('#p-sbenv').value.split(',').map(s => s.trim()).filter(Boolean);
-      const nid = $('#p-id').value.trim();
-      rename(n, nid);
+      const sb = p.sandbox = { ...p.sandbox };
+      if (agent) { p.model = $('#p-model').value; p.agent = $('#p-agent').value.trim(); p.prompt = $('#p-prompt').value; }
+      else p.run = $('#p-run').value;
+      p.description = $('#p-desc').value.trim();
+      p.workdir = $('#p-workdir').value.trim();
+      p.timeout_min = parseFloat($('#p-timeout').value) || 0;
+      p.produces = csv($('#p-produces').value);
+      sb.write = csv($('#p-sbwrite').value);
+      sb.env = csv($('#p-sbenv').value);
       g.render(); g.onChange();
     };
-    pb.querySelectorAll('input,select,textarea').forEach(i => i.onchange = apply);
-    const runTa = $('#p-run'), runHl = $('#p-run-hl');
-    if (runTa && runHl) {
-      const pre = runHl.parentElement;
-      const paintHl = () => { runHl.innerHTML = hlBash(runTa.value) + '\n';
-        pre.scrollTop = runTa.scrollTop; pre.scrollLeft = runTa.scrollLeft; };
-      runTa.addEventListener('input', paintHl);
-      runTa.addEventListener('scroll', () => {
-        pre.scrollTop = runTa.scrollTop; pre.scrollLeft = runTa.scrollLeft; });
-      runTa.addEventListener('keydown', e => {   // tab indents instead of jumping focus
-        if (e.key !== 'Tab') return;
-        e.preventDefault();
-        runTa.setRangeText('\t', runTa.selectionStart, runTa.selectionEnd, 'end');
-        runTa.dispatchEvent(new Event('input'));
-      });
-      paintHl();
-    }
-    pb.querySelectorAll('.chip').forEach(c => c.onclick = () => {
-      p.sandbox = p.sandbox || {};
-      if (c.dataset.sb === 'net') { p.sandbox.net = p.sandbox.net === 'full' ? 'none' : 'full'; }
-      if (c.dataset.sb === 'open') { p.sandbox.open = !p.sandbox.open; }
-      c.classList.toggle('on'); apply();
-    });
-    $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
-  }
-  function rename(n, to) {
-    if (to === n.id || g.renameNode(n.id, to)) return;
-    $('#p-id').value = n.id;
-    toast(g.nodes.has(to) ? `'${to}' is already a node here` : 'ids: start with a letter, then letters, digits, - or _', 'err');
-  }
-  function bindProps(n) {
-    $('#del-node').onclick = () => { g.removeNode(n.id); paintProps(null); };
-    $('#p-id').onchange = () => {
-      rename(n, $('#p-id').value.trim());
+    const mainField = $('#p-run,#p-prompt');
+    pb.querySelectorAll('input:not(#p-id),select,textarea').forEach(i => { i.onchange = apply; });
+    mainField.addEventListener('input', debounce(() => { if (mainField.isConnected) apply(); }, 350));   // hints follow the typing
+    bindSeg('p-onfail', v => { p.on_fail = v; g.onChange(); });
+    bindSeg('p-net', v => {
+      const sb = p.sandbox = { ...p.sandbox };
+      if ((v === 'on') === agent) delete sb.net; else sb.net = agent ? 'none' : 'full';
       g.onChange();
-    };
-    $('#p-note').onchange = () => { n.props.note = $('#p-note').value; g.onChange(); };
+    });
+    bindSeg('p-open', v => { p.sandbox = { ...p.sandbox, open: v === 'off' }; g.onChange(); });
+    $('#p-secs')?.addEventListener('click', e => {
+      const b = e.target.closest('[data-sec]'); if (!b) return;
+      b.classList.toggle('on'); b.setAttribute('aria-pressed', b.classList.contains('on'));
+      $('#p-sbenv').value = [...pb.querySelectorAll('[data-sec].on')].map(x => x.dataset.sec).join(', '); apply();
+    });
+    pb.querySelector('.more').ontoggle = e => { moreOpen = e.target.open; };
+    if (!agent) wireCode($('#p-run'), $('#p-run-hl'));
+    bindStep(n); bindTry(n.id); paintSources(n.id);
+  }
+  const tryHtml = hint => `<div class="try"><button class="go" id="try" title="t — saves the flow, then ${esc(hint)}">▶ try this step</button>
+    <span class="muted small">${hint}</span><div id="tryout"></div></div>`;
+  function bindTry(id) {
+    $('#try').onclick = () => { if (tries[id]?.live) { $('#try').disabled = true; api.post(`/api/runs/${tries[id].run}/${tries[id].status === 'pending' ? 'cancel' : 'stop'}`); } else tryStep(id); };
+    paintTry(id);
+  }
+  function wireCode(ta, hl) {
+    const pre = hl.parentElement;
+    const scroll = () => { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; };
+    const paint = () => { hl.innerHTML = hlBash(ta.value) + '\n'; scroll(); };
+    ta.addEventListener('input', paint);
+    ta.addEventListener('scroll', scroll);
+    ta.addEventListener('keydown', e => {   // tab indents; esc, then tab, leaves the field
+      if (e.key !== 'Tab' || e.shiftKey) return;
+      e.preventDefault();
+      ta.setRangeText('\t', ta.selectionStart, ta.selectionEnd, 'end');
+      ta.dispatchEvent(new Event('input'));
+    });
+    paint();
+  }
+  function paintBar(pb, n) {
+    const p = n.props, chains = p.branches || [];
+    pb.innerHTML = n.kind === 'join'
+      ? `${head(n, 'join')}<p class="muted">Waits until everything wired into it is finished.</p>${tail}`
+      : `${head(n, 'fork')}
+        <div class="field"><label>its branches run</label>${seg('p-par', p.parallel ? 'on' : 'off', [['on', 'at the same time'], ['off', 'one by one']])}
+          <div class="muted small">${p.parallel ? 'Agents in different branches need their models in VRAM together.' : 'Safe for big models: only one is loaded at a time.'}</div></div>
+        <div class="field"><label>branches</label>${chains.map(c => `<div class="chainrow">${c.map(esc).join(' → ')}</div>`).join('') || '<div class="muted">follow the wires</div>'}</div>
+        <div class="actions"><button class="go" id="add-br">+ branch</button></div>${tail}`;
+    $('#dup-node').remove();
+    bindSeg('p-par', v => edit({ op: 'parallel', node: n.id, on: v === 'on' }));
+    const br = $('#add-br'); if (br) br.onclick = () => pick({ from: n.id });
+    bindStep(n);
+  }
+  function paintFlow(pb) {
+    const steps = [...g.nodes.values()].filter(n => !['start', 'end', 'fork', 'join'].includes(n.kind)).length;
+    pb.innerHTML = `
+      ${steps < 2 ? `<div class="tip"><b>Building a flow</b>
+        <p><i class="tip-plus">+</i> on a wire adds a step right there. <kbd>a</kbd> adds the next one.</p>
+        <p>Click a step to edit it, then <b>try</b> it alone before running everything.</p></div>` : ''}
+      <div class="field fdesc"><label>what this flow does</label><textarea id="pf-desc" placeholder="a note to your future self">${esc(flow.description || '')}</textarea></div>
+      <div class="field"><label>when a step fails</label>${seg('f-onfail', flow.on_fail || 'stop', [['stop', 'stop the run'], ['continue', 'keep going']])}
+        <div class="muted small">for new steps; each step can decide for itself</div></div>
+      <div class="field"><label>VRAM budget, GiB</label><input id="f-vram" type="number" min="1" value="${flow.vram_gb || ''}" placeholder="all there is"></div>
+      <div class="muted small">same flow in a shell: <code>qflow tree ${esc(flow.id)}</code></div>`;
+    $('#pf-desc').oninput = () => { flow.description = $('#pf-desc').value; g.onChange(); };
+    $('#f-vram').onchange = () => { flow.vram_gb = parseFloat($('#f-vram').value) || null; g.onChange(); };
+    bindSeg('f-onfail', v => { flow.on_fail = v; g.onChange(); });
   }
 
-  const save = async () => {
-    if (document.activeElement?.closest?.('#props,#flow-props')) document.activeElement.blur();  // commit the field being typed in
-    const spec = g.toSpec();
-    spec.id = flow.id;
-    spec.name = $('#f-name').value || flow.id;
-    const desc = flow.description || '';
-    if (desc.trim()) spec.description = desc.trim();
-    const v = parseFloat($('#f-vram').value);
-    if (v > 0) spec.vram_gb = v;
-    spec.on_fail = $('#f-onfail').value;
-    if (flow.on_vram && flow.on_vram !== 'fail') spec.on_vram = flow.on_vram;
-    // triggers/notify are canonical now — legacy `schedule:` migrates into
-    // a cron trigger on save; private `_`-keys are engine internals
+  // the document as it would be saved
+  function fullSpec() {
+    const out = { id: flow.id, name: flow.name || flow.id, ...g.toSpec(), on_fail: flow.on_fail || 'stop' };
+    if (flow.description?.trim()) out.description = flow.description.trim();
+    if (flow.vram_gb > 0) out.vram_gb = flow.vram_gb;
+    if (flow.on_vram && flow.on_vram !== 'fail') out.on_vram = flow.on_vram;
+    // legacy `schedule:` migrates into a cron trigger; `_` keys are engine internals
     const trigs = (flow.triggers || []).map(t =>
       Object.fromEntries(Object.entries(t).filter(([k]) => !k.startsWith('_'))));
-    if (trigs.length) spec.triggers = trigs;
-    else if (flow.schedule) spec.schedule = flow.schedule;
-    const nfy = flow.notify;
-    if (nfy?.channels?.length && nfy.on?.length) spec.notify = nfy;
+    if (trigs.length) out.triggers = trigs;
+    if (flow.notify?.channels?.length && flow.notify.on?.length) out.notify = flow.notify;
+    return out;
+  }
+  const save = async () => {
+    commit(); await line;             // the field being typed in, an edit on its way
     const sent = snap();
-    const r = await api.put(`/api/flows/${flow.id}`, { flow: spec });
+    let r = await api.put(`/api/flows/${flow.id}`, { flow: fullSpec(), rev });
+    if (stale()) return false;
+    if (r.data.changed) {             // `qflow add`, an editor, another tab
+      const mine = await askConfirm({ title: 'changed somewhere else', ok: 'overwrite it',
+        msg: 'This flow was edited outside this page since you opened it: by the CLI, a text editor or another tab. Saving now would undo that. To see the other version, cancel and reload the page.' });
+      if (!mine || stale()) return false;
+      r = await api.put(`/api/flows/${flow.id}`, { flow: fullSpec() });
+    }
     const vs = $('#vstatus');
     if (stale()) return false;
     if (r.data.ok) {
-      if (snap() === sent) { dirty = false; $('#save').disabled = true; }
-      vs.textContent = r.data.warnings?.length ? `saved, ${r.data.warnings.length} warning${r.data.warnings.length > 1 ? 's' : ''}` : 'saved ✓';
-      vs.title = (r.data.warnings || []).join('\n'); vs.className = 'status ok';
-    } else { vs.title = vs.textContent = (r.data.errors || [r.data.error || 'save failed'])[0]; vs.className = 'status err'; }
+      rev = r.data.rev;
+      if (snap() === sent) { dirty = false; $('#save').disabled = true; vs.textContent = 'saved'; vs.className = 'status ok'; }
+      if (r.data.kept) toast(`comments in the yaml don't survive a save; the old file is ${r.data.kept}`);
+    } else {
+      vs.textContent = 'not saved'; vs.className = 'status err';
+      if (r.data.errors) { check(); $('#isslist').hidden = false; }
+      toast(r.data.errors ? 'something needs fixing before this can be saved' : r.data.error || 'save failed', 'err');
+    }
     return !!r.data.ok;
   };
   $('#save').onclick = save;
   // what you see is what runs — pending edits are saved first
-  $('#run').onclick = async () => { if (!dirty || await save()) runFlow(flow.id); };
+  $('#run').onclick = async () => { commit(); await line; if (!dirty || await save()) runFlow(flow.id); };
+  const go = id => { if (!id) return; g.sel = { type: 'node', id }; g.reveal(id); g.render(); paintProps(g.sel); };
   const onKey = e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
-    if (typing(e) || document.querySelector('.modal-wrap,.pal-wrap')) return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? travel(future, past) : travel(past, future); return; }
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase();
+    if (mod && key === 's') { e.preventDefault(); save(); return; }
+    if (document.querySelector('.modal-wrap,.pal-wrap')) return;
+    if (e.key === 'Escape' && document.activeElement?.closest?.('#props')) { document.activeElement.blur(); return; }
+    if (typing(e)) return;
+    if (mod && key === 'z') { e.preventDefault(); e.shiftKey ? travel(future, past) : travel(past, future); return; }
+    const id = g.sel?.type === 'node' && !['__start', '__end'].includes(g.sel.id) ? g.sel.id : null;
+    const step = id && !['fork', 'join'].includes(g.nodes.get(id)?.kind) ? id : null;
+    if (mod && key === 'd') { e.preventDefault(); if (step) edit({ op: 'duplicate', node: step }); return; }
+    if (mod || e.altKey) return;
+    const arrow = { ArrowRight: [1, 0], ArrowLeft: [-1, 0], ArrowDown: [0, 1], ArrowUp: [0, -1] }[e.key];
+    if (arrow && !e.target.closest?.('#props')) { e.preventDefault(); go(g.sel?.type === 'node' ? g.toward(g.sel.id, ...arrow) : '__start'); return; }
     if (e.key === 'f') g.fitView();
     if (e.key === 'l') tidy();
-    if ((e.key === 'Delete' || e.key === 'Backspace') && g.sel) {
-      if (['__start', '__end'].includes(g.sel.id)) return;   // terminals stay
-      if (g.sel.type === 'node') g.removeNode(g.sel.id);
-      else g.removeEdge(g.sel.a, g.sel.b);
-      g.sel = null; paintProps(null);
-    }
+    if (e.key === 'a') { e.preventDefault(); pick(nextTo()); }
+    if (e.key === 'b' && step) { e.preventDefault(); pick({ beside: step }); }
+    if (e.key === 't' && step) tryStep(step);
+    if (e.key === 'Enter' && step && e.target === document.body) { e.preventDefault(); $('#p-run,#p-prompt,#p-message')?.focus(); }
+    if (e.key === 'Delete' || e.key === 'Backspace') remove(g.sel);
   };
   document.addEventListener('keydown', onKey);
+  paintProps(null);
+  now = snap(); loaded = true; paintUndo(); check();
   return () => {
     document.removeEventListener('keydown', onKey);
     paletteRepaint = null; dirty = false;

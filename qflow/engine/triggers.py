@@ -232,7 +232,7 @@ class TriggerEngine:
 
     def on_event(self, ev: dict) -> None:
         """Feed daemon events in — flow-event triggers react to run_done."""
-        if ev.get("type") != "run_done":
+        if ev.get("type") != "run_done" or ev.get("step"):   # trying a step isn't a run
             return
         src_flow, status = ev.get("flow"), ev.get("status")
         for f in flow_files(self.flows_dir):

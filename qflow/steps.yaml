@@ -1,0 +1,76 @@
+# Ready-made steps — what the "+" on the canvas and `qflow add` offer.
+#   node:      the step, as it goes into the flow
+#   run_after: used instead of `run` when another step comes first; {prev} is its name
+#   block:     several nodes at once, fork first and join last
+- id: script
+  name: Run a script
+  hint: shell commands
+  node: {kind: script, run: echo hello}
+
+- id: agent
+  name: Ask an agent
+  hint: opencode with a local model, can use tools
+  node: {kind: agent, prompt: Say what this agent should do.}
+
+- id: ask-model
+  name: Ask a model a question
+  hint: one prompt in, one answer.txt out
+  node:
+    kind: script
+    run: |-
+      MODEL=qwen3.5:4b
+      ASK="Why is the sky dark at night? Two sentences."
+      python3 - "$MODEL" "$ASK" <<'PY' | tee "$QFLOW_ARTIFACTS/answer.txt"
+      import json, sys, urllib.request
+      body = json.dumps({"model": sys.argv[1], "prompt": sys.argv[2], "stream": False})
+      r = urllib.request.urlopen("http://127.0.0.1:11434/api/generate", body.encode())
+      print(json.load(r)["response"].strip())
+      PY
+    timeout_min: 10
+    sandbox: {net: full}
+  run_after: |-
+    MODEL=qwen3.5:4b
+    ASK="Summarize this in three sentences."
+    cat "$QFLOW_RUN_DIR"/artifacts/{prev}/* > "$QFLOW_ARTIFACTS/input.txt"
+    python3 - "$MODEL" "$ASK" "$QFLOW_ARTIFACTS/input.txt" <<'PY' | tee "$QFLOW_ARTIFACTS/answer.txt"
+    import json, sys, urllib.request
+    prompt = sys.argv[2] + "\n\n" + open(sys.argv[3]).read()
+    body = json.dumps({"model": sys.argv[1], "prompt": prompt, "stream": False})
+    r = urllib.request.urlopen("http://127.0.0.1:11434/api/generate", body.encode())
+    print(json.load(r)["response"].strip())
+    PY
+
+- id: fetch
+  name: Fetch a web page
+  hint: curl to a file, network on
+  node:
+    kind: script
+    run: |-
+      curl -fsSL "https://example.com" -o "$QFLOW_ARTIFACTS/page.html"
+      wc -c "$QFLOW_ARTIFACTS/page.html"
+    timeout_min: 5
+    sandbox: {net: full}
+
+- id: check
+  name: Check before going on
+  hint: stops the run unless the test passes
+  node:
+    kind: script
+    run: test "$(date +%u)" -le 5 || { echo "weekend, stopping here"; exit 1; }
+  run_after: |-
+    # stop here unless the step before left something behind
+    test -n "$(ls -A "$QFLOW_RUN_DIR/artifacts/{prev}")" || { echo "{prev} left no files"; exit 1; }
+
+- id: notify
+  name: Send a notification
+  hint: desktop, webhook or command
+  node: {kind: notify, channel: desktop, message: "{flow_name} reached {node}"}
+
+- id: parallel
+  name: Run things at the same time
+  hint: two branches that meet again
+  block:
+    - {id: fork, kind: fork, parallel: true, branches: [[left], [right]]}
+    - {id: left, kind: script, run: echo left}
+    - {id: right, kind: script, run: echo right}
+    - {id: join, kind: join}

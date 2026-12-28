@@ -11,7 +11,7 @@ See PLAN.md for the design.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,35 @@ _LINT: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bchmod\s+777\b"), "chmod 777"),
     (re.compile(r">\s*/dev/sd[a-z]"), "raw disk redirect"),
 ]
+
+
+def wires(branches: dict[str, list[list[str]]],
+          edges: list) -> list[tuple[str, str]]:
+    """Every connection: the edges, plus those a fork's `branches:` imply."""
+    out = [(a, b) for a, b in edges]
+    for fork, chains in branches.items():
+        after = [b for a, b in edges if a == fork]
+        for chain in chains or []:
+            if chain:
+                out += zip([fork, *chain], chain)
+                out += [(chain[-1], b) for b in after]
+    return out
+
+
+def before(kinds: dict[str, str], branches: dict[str, list[list[str]]],
+           edges: list, nid: str) -> list[str]:
+    """Steps (not bars) that are finished when `nid` starts, nearest first."""
+    prev: dict[str, list[str]] = {}
+    for a, b in wires(branches, edges):
+        prev.setdefault(b, []).append(a)
+    out: list[str] = []
+    todo = list(prev.get(nid, []))
+    while todo:
+        x = todo.pop(0)
+        if x not in out and x != nid:
+            out.append(x)
+            todo += prev.get(x, [])
+    return [x for x in out if kinds.get(x, "fork") not in ("fork", "join")]
 
 
 @dataclass
@@ -153,6 +182,19 @@ class Flow:
         if done != len(self.nodes):
             raise ValueError("cycle detected — flow graph must be a DAG")
         return out
+
+    def wires(self) -> list[tuple[str, str]]:
+        return wires({n.id: n.branches for n in self.nodes.values()}, self.edges)
+
+    def before(self, nid: str) -> list[str]:
+        """Steps whose files `nid` can count on, nearest first."""
+        return before({n.id: n.kind for n in self.nodes.values()},
+                      {n.id: n.branches for n in self.nodes.values()}, self.edges, nid)
+
+    def only(self, nid: str) -> "Flow":
+        """This flow with a single step in it — for trying that step alone."""
+        return replace(self, nodes={nid: self.nodes[nid]},
+                       edges=[("start", nid), (nid, "end")], triggers=[], notify={})
 
     def branch_nodes(self) -> set[str]:
         """Node ids that live inside some fork's branches."""
@@ -380,6 +422,8 @@ def _norm_notify(raw: Any, fid: str, errors: list[str],
     if bad:
         _err(errors, fid, f"notify.on entries must be in {sorted(NOTIFY_ON)}: {bad}")
     out["on"] = [s for s in on if s in NOTIFY_ON]
+    if raw.get("message"):
+        out["message"] = str(raw["message"])
     chans = raw.get("channels", [])
     if not isinstance(chans, list):
         _err(errors, fid, "notify.channels must be a list")
@@ -578,18 +622,18 @@ def loads(text: str, path: str | Path = "flow.yaml") -> SpecResult:
         if kind == "script":
             node.run = str(rn.get("run", "") or "")
             if not node.run.strip():
-                _err(errors, nid, "script node requires 'run'")
+                _err(errors, nid, "has no command yet ('run' is empty)")
             for rx, what in _LINT:
                 if rx.search(node.run):
-                    warnings.append(f"{nid}: '{node.run[:60]}' looks like {what} — sandbox is your real boundary")
+                    warnings.append(f"{nid}: looks like {what} — sandbox is your real boundary")
         elif kind == "agent":
             node.agent = str(rn.get("agent", "") or "")
             node.model = str(rn.get("model", "") or "")
             node.prompt = str(rn.get("prompt", "") or "")
             if not node.agent and not node.prompt:
-                _err(errors, nid, "agent node requires 'agent' and/or 'prompt'")
+                _err(errors, nid, "doesn't say what to do yet (needs a 'prompt' or an 'agent')")
             if not node.workdir:
-                warnings.append(f"{nid}: no workdir — agent runs in CWD")
+                warnings.append(f"{nid}: no workdir — the agent starts in the empty run folder")
         elif kind == "notify":
             node.message = str(rn.get("message", "") or "")
             node.channel = str(rn.get("channel", "") or "")

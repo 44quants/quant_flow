@@ -292,6 +292,10 @@ the semantics of a UML activity diagram, the finish of a modern AI tool
   long-press context menu on iPad.
 - **Palette**: quant chips built from ollama tags (dragging a model spawns
   an agent node), script, fork/join bar, saved snippets.
+- **Building**: "+" on every wire, "+ alongside" on every step, one step
+  picker (`steps.yaml`) behind every gesture; steps wire, name and place
+  themselves. All edits live in `edit.py`, shared with the CLI. A step can be
+  tried alone; problems sit on the step they belong to, with a fix.
 - **Props panel** (right): model picker with size + footprint estimate,
   prompt editor, timeout, on_fail, produces, sandbox toggles shown as
   visible exception chips — the strict profile is the default chip state.
@@ -310,8 +314,9 @@ the semantics of a UML activity diagram, the finish of a modern AI tool
 ```
 qflow serve                    # daemon: engine + scheduler + UI
 qflow list                     # flows
-qflow validate <file.yaml>
-qflow run <id|file.yaml>       # foreground, streams node progress
+qflow validate <id|file.yaml>  # problems per step, each with the fixing command
+qflow run <id|file.yaml>       # foreground, streams node progress; --step <name>
+qflow tree|steps|add|set|move|drop|copy|wire|unwire|when|notify   # build a flow
 qflow runs | qflow show <run>  # history, per-node status/logs
 qflow stop <run>               # kill-switch
 qflow doctor                   # check deps: bwrap, opencode, ollama, nvidia-smi

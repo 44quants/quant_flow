@@ -171,11 +171,20 @@ class DB:
             "SELECT id, flow_id, status, started_at, finished_at, created_at FROM ("
             " SELECT *, ROW_NUMBER() OVER ("
             "   PARTITION BY flow_id ORDER BY created_at DESC, id DESC) AS rn"
-            " FROM runs) WHERE rn <= ? ORDER BY created_at ASC, id ASC", (n,))
+            " FROM runs WHERE trigger != 'step') WHERE rn <= ?"   # trying a step isn't a run
+            " ORDER BY created_at ASC, id ASC", (n,))
         out: dict[str, list[dict]] = {}
         for r in rows:
             out.setdefault(r["flow_id"], []).append(dict(r))
         return out
+
+    def last_done(self, flow_id: str, node_id: str) -> dict | None:
+        """The newest run in which this step succeeded."""
+        row = self._one(
+            "SELECT r.id, r.created_at FROM node_results n JOIN runs r ON r.id = n.run_id"
+            " WHERE r.flow_id = ? AND n.node_id = ? AND n.status = 'done'"
+            " ORDER BY r.created_at DESC, r.id DESC LIMIT 1", (flow_id, node_id))
+        return dict(row) if row else None
 
     def finished_before(self, iso: str) -> list[str]:
         """Ids of finished runs older than `iso` — prune candidates."""

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from qflow import server, spec  # noqa: E402
+from qflow import advice, edit, server, spec  # noqa: E402
 from qflow.config import Config, ensure_token  # noqa: E402
 from qflow.db import DB  # noqa: E402
 from qflow.engine import executor, export, sandbox, triggers  # noqa: E402
@@ -209,6 +209,34 @@ class Api(Tmp):
         for bad in ("n/link", "..%2F..%2F..%2Fconf%2Ftoken"):
             self.assertEqual(self.c.get(f"/api/runs/r1/artifacts/{bad}").status_code, 404)
 
+    def test_save_does_not_undo_someone_elses_edit(self):
+        p = self.cfg.flows_dir / "one.yaml"
+        p.write_text(spec.yaml.safe_dump(self.BODY))
+        seen = self.c.get("/api/flows/one").json()["rev"]
+        first = self.c.put("/api/flows/one", json={"flow": self.BODY, "rev": seen}).json()
+        self.assertEqual(self.c.put("/api/flows/one", json={
+            "flow": self.BODY, "rev": first["rev"]}).status_code, 200)
+        p.write_text(p.read_text() + "description: from the shell\n")
+        r = self.c.put("/api/flows/one", json={"flow": self.BODY, "rev": first["rev"]})
+        self.assertEqual((r.status_code, r.json()["changed"]), (409, True))
+        self.assertIn("from the shell", p.read_text())
+
+    def test_edit_validate_and_files(self):
+        doc = spec.yaml.safe_load(LINE)
+        r = self.c.post("/api/flows/edit", json={"flow": doc, "op": {
+            "op": "add", "step": "fetch", "at": {"after": "a"}}}).json()
+        self.assertEqual(r["focus"], "fetch")
+        bad = self.c.post("/api/flows/edit", json={"flow": doc, "op": {"op": "remove", "node": "z"}})
+        self.assertEqual(bad.status_code, 422)
+        self.assertIn("z", bad.json()["error"])
+        doc["nodes"][0]["run"] = ""
+        got = self.c.post("/api/flows/validate", json={"flow": doc}).json()["problems"]
+        self.assertEqual((got[0]["node"], got[0]["level"]), ("a", "error"))
+        (self.cfg.flows_dir / "f.yaml").write_text(LINE)
+        self.assertEqual(self.c.get("/api/flows/f/files").json(), {"steps": {}})
+        self.assertEqual(self.c.post("/api/flows/f/run", json={"step": "nope"}).status_code, 404)
+        self.assertTrue(self.c.get("/api/steps").json()["steps"])
+
     def test_templates_are_valid(self):
         ts = self.c.get("/api/templates").json()["templates"]
         self.assertGreaterEqual(len(ts), 4)
@@ -245,6 +273,111 @@ nodes: [{id: f, kind: fork, branches: [[a, b], [c]]}, {id: a, kind: script, run:
         self.assertEqual(r.returncode, 1)
         logs = {p.stem for p in (self.tmp / "out/logs").iterdir()}
         self.assertEqual(logs, {"a", "c"})
+
+
+LINE = """
+id: f
+name: f
+nodes: [{id: a, kind: script, run: 'echo 1 > "$QFLOW_ARTIFACTS/x"'},
+        {id: b, kind: script, run: 'cat "$QFLOW_RUN_DIR/artifacts/a/x"'}]
+edges: [[start, a], [a, b], [b, end]]
+"""
+
+
+class Edit(Tmp):
+    """One edit = one gesture on the canvas = one CLI command."""
+
+    def do(self, *ops: dict, text: str = LINE) -> edit.Doc:
+        doc = spec.yaml.safe_load(text)
+        for op in ops:
+            doc, self.focus = edit.apply(doc, op)
+        r = spec.loads(edit.dumps(doc))
+        self.assertEqual(r.errors, [])
+        return edit.Doc(doc)
+
+    def wired(self, d: edit.Doc) -> set[tuple]:
+        return {tuple(e) for e in d.edges}
+
+    def test_add_lands_in_the_line(self):
+        for at, want in (({}, ("b", "script")), ({"after": "a"}, ("a", "script")),
+                         ({"before": "a"}, ("start", "script")),
+                         ({"between": ["a", "b"]}, ("a", "script"))):
+            d = self.do({"op": "add", "step": "script", "at": at})
+            self.assertIn(want, self.wired(d), at)
+            self.assertEqual(len(d.edges), 4, at)
+
+    def test_remove_heals_the_gap(self):
+        d = self.do({"op": "remove", "node": "a"})
+        self.assertEqual(self.wired(d), {("start", "b"), ("b", "end")})
+
+    def test_beside_runs_in_parallel_and_dissolves_again(self):
+        d = self.do({"op": "add", "step": "script", "name": "c", "at": {"beside": "b"}})
+        fork = next(n for n in d.d["nodes"] if n["kind"] == "fork")
+        self.assertTrue(fork["parallel"])
+        self.assertEqual(sorted(fork["branches"]), [["b"], ["c"]])
+        d = self.do({"op": "add", "step": "script", "name": "c", "at": {"beside": "b"}},
+                    {"op": "remove", "node": "c"})
+        self.assertEqual(self.wired(d), {("start", "a"), ("a", "b"), ("b", "end")})
+        self.assertEqual(d.ids(), ["a", "b"])
+
+    def test_rename_follows_into_paths(self):
+        d = self.do({"op": "rename", "node": "a", "to": "Get Data"})
+        self.assertEqual(self.focus, "Get-Data")
+        self.assertIn("artifacts/Get-Data/x", d.node("b")["run"])
+
+    def test_refuses_nonsense(self):
+        for op in ({"op": "remove", "node": "zzz"}, {"op": "connect", "from": "b", "to": "a"},
+                   {"op": "add", "step": "zzz"}, {"op": "zzz"}):
+            with self.assertRaises(edit.EditError, msg=op):
+                self.do(op)
+
+    def test_comments_are_kept_aside(self):
+        p = self.tmp / "flows" / "f.yaml"
+        p.write_text("# mine" + LINE)
+        kept = edit.write(p, "id: f\n")
+        self.assertIn("# mine", Path(kept).read_text())
+        p.write_text(LINE)
+        self.assertIsNone(edit.write(p, "id: f\n"))
+
+    def test_advice_fixes_work_when_applied(self):
+        text = LINE.replace("echo 1 >", "curl -s x >").replace(", [a, b]", "")
+        got = advice.check(text, set())
+        fixes = [p["fix"]["op"] for p in got if p.get("fix")]
+        self.assertTrue(any(o["op"] == "set" for o in fixes), got)
+        self.assertEqual({advice.as_command("f", o) for o in fixes},
+                         {"qflow set f a sandbox.net=full", "qflow wire f a b"})
+        d = self.do(*fixes, text=text)
+        self.assertEqual(d.node("a")["sandbox"]["net"], "full")
+        self.assertEqual(advice.check(edit.dumps(d.d), set()), [])
+
+
+class StepRun(Tmp):
+    def go(self, step: str | None = None) -> tuple[dict, list[dict]]:
+        evs: list[dict] = []
+        return executor.run_flow(self.flow(LINE), DB(self.cfg.db_path), self.cfg.runs_dir,
+                                 self.cfg.conf_dir, emit=evs.append, step=step), evs
+
+    def test_step_gets_what_earlier_steps_left(self):
+        res, _ = self.go("b")                      # nothing there yet: say so
+        self.assertEqual(res["status"], "failed")
+        self.assertIn('"missing"', (Path(res["run_dir"]) / "status.json").read_text())
+        self.go("a")
+        res, evs = self.go("b")
+        self.assertEqual(res["status"], "completed")
+        self.assertIn("1", self.log(res, "b").splitlines())
+        self.assertFalse((Path(res["run_dir"]) / "logs/a.log").exists())   # only b ran
+        self.assertEqual([e for e in evs if e["type"] == "run_done"][0]["step"], "b")
+
+    def test_trying_a_step_does_not_count_as_a_run(self):
+        self.go("a")
+        self.assertEqual(DB(self.cfg.db_path).recent_by_flow().get("f", []), [])
+
+    def test_prompt_knows_the_run_folder(self):
+        n = self.flow("""
+id: p
+nodes: [{id: q, kind: agent, model: ollama/m, prompt: 'read $QFLOW_RUN_DIR/x, costs $5'}]
+""").nodes["q"]
+        self.assertEqual(executor._node_cmd(n, {"QFLOW_RUN_DIR": "/r"})[-1], "read /r/x, costs $5")
 
 
 if __name__ == "__main__":

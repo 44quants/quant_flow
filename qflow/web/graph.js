@@ -1,6 +1,8 @@
 // QuantFlow graph — model + SVG renderer + pointer interactions.
 // Vanilla: one <svg>, one <g> viewport, Pointer Events for mouse+touch.
 // Model (nodes/edges/view) is pure data; renderer is replaceable.
+// The canvas only reports gestures (onConnect, onInsert…). What they do to the
+// flow is decided by qflow/edit.py, the same code the CLI uses.
 
 const NODE_W = 176, NODE_H = 76, BAR_W = 220, BAR_H = 16, TERM_R = 13;
 
@@ -11,6 +13,10 @@ export class Graph {
     svg.classList.toggle('ro', !this.editable);  // read-only: click not drag
     this.onSelect = opts.onSelect || (() => {});
     this.onChange = opts.onChange || (() => {});
+    this.onConnect = opts.onConnect || (() => {});    // (from, to) wire dropped on a step
+    this.onPick = opts.onPick || (() => {});          // (place, world pos?) "add something here"
+    this.onSplice = opts.onSplice || (() => {});      // (id, a, b) loose step dropped on a wire
+    this.marks = {};          // node_id -> {level, text} problem badges
     this.onUserView = opts.onUserView || (() => {});  // user took the camera (pan/zoom/minimap)
     this.nodes = new Map();   // id -> {id,kind,x,y,w,h,props}
     this.edges = [];          // [{a,b}]
@@ -28,64 +34,42 @@ export class Graph {
   }
 
   // ---------------- model ----------------
-  addNode(id, kind, x, y, props = {}) {
-    const dims = kind === 'fork' || kind === 'join'
-      ? { w: BAR_W, h: BAR_H }
-      : (kind === 'start' || kind === 'end' ? { w: TERM_R * 2, h: TERM_R * 2 }
-        : { w: NODE_W, h: NODE_H });
-    const n = { id, kind, x, y, ...dims, props };
-    this.nodes.set(id, n);
-    this.render();
-    this.onChange();
-    return n;
-  }
   moveNode(id, x, y) { const n = this.nodes.get(id); if (n) { n.x = x; n.y = y; this.render(); } }
-  removeNode(id) {
-    this.edges = this.edges.filter(e => e.a !== id && e.b !== id);
-    this.nodes.delete(id);
-    for (const x of this.nodes.values())   // a chain can't keep a deleted step
-      if (x.props?.branches)
-        x.props.branches = x.props.branches.map(c => c.filter(i => i !== id)).filter(c => c.length);
-    this.render(); this.onChange();
-  }
-  addEdge(a, b) {
-    if (a === b || this.edges.some(e => e.a === a && e.b === b)) return false;
-    this.edges.push({ a, b });
-    this.render(); this.onChange();
-    return true;
-  }
-  removeEdge(a, b) {
-    this.edges = this.edges.filter(e => !(e.a === a && e.b === b));
-    this.render(); this.onChange();
-  }
   setNodeState(id, st) {
     if (this.state[id] === st) return;
     this.state[id] = st;
     this.render();
   }
-  // ids live in three places: the node map, edges, and fork `branches`
-  renameNode(from, to) {
-    const n = this.nodes.get(from);
-    if (!n || !to || from === to || this.nodes.has(to)) return false;
-    if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(to) || to === 'start' || to === 'end') return false;
-    n.id = to;
-    this.nodes = new Map([...this.nodes.values()].map(x => [x.id, x]));
-    for (const e of this.edges) { if (e.a === from) e.a = to; if (e.b === from) e.b = to; }
-    for (const x of this.nodes.values())
-      if (x.props?.branches)
-        x.props.branches = x.props.branches.map(c => c.map(i => i === from ? to : i));
-    if (from in this.state) { this.state[to] = this.state[from]; delete this.state[from]; }
-    if (this.sel?.id === from) this.sel.id = to;
-    this.render();
-    return true;
+  setMarks(m) { this.marks = m; this.render(); }
+  // steps that are finished when `id` starts, nearest first
+  before(id) {
+    const out = [], todo = [id];
+    while (todo.length) {
+      const x = todo.shift();
+      for (const e of this.edges) if (e.b === x && !out.includes(e.a) && e.a !== id) { out.push(e.a); todo.push(e.a); }
+    }
+    return out.filter(i => !['start', 'end', 'fork', 'join'].includes(this.nodes.get(i)?.kind));
   }
-  clearState() { this.state = {}; this.render(); }
+  loose(id) { return !this.edges.some(e => e.a === id || e.b === id); }
+  // the closest step in a direction, for arrow keys
+  toward(id, dx, dy) {
+    const c = n => ({ x: n.x + n.w / 2, y: n.y + n.h / 2 }), at = c(this.nodes.get(id));
+    let best = null, cost = Infinity;
+    for (const n of this.nodes.values()) {
+      const x = c(n).x - at.x, y = c(n).y - at.y;
+      const ahead = x * dx + y * dy, aside = Math.abs(x * dy) + Math.abs(y * dx);
+      if (n.id !== id && ahead > 8 && ahead + aside * 2 < cost) { best = n.id; cost = ahead + aside * 2; }
+    }
+    return best;
+  }
   // trigger/notify chips pinned to the start/end terminals — labels only,
   // the terminal itself stays the selectable/editing handle
   setDecor(which, items) { this.decor[which] = items || []; this.render(); }
+  // how far the chips stick out beside a terminal
+  _decoW(n) { return Math.max(0, ...(this.decor[n.kind] || []).map(l => chipW(l) + 8)); }
 
   // ---------------- spec <-> graph ----------------
-  loadSpec(f) {
+  loadSpec(f, { keepView = false } = {}) {
     this.nodes.clear(); this.edges = [];
     for (const n of f.nodes || []) {
       this.addNodeSilent(n.id, n.kind, n.x, n.y, { ...n });
@@ -116,18 +100,21 @@ export class Graph {
     this.addNodeSilent('__start', 'start', lay.start?.x, lay.start?.y);
     this.addNodeSilent('__end', 'end', lay.end?.x, lay.end?.y);
     const unpositioned = [...this.nodes.values()].filter(n => n.kind !== 'start' && n.kind !== 'end');
-    if (unpositioned.length && !unpositioned.some(n => n.x || n.y)) this.autoLayout();
+    const lost = (f.nodes || []).filter(n => n.x == null || n.y == null).map(n => n.id);
+    if (unpositioned.length && lost.length === unpositioned.length) this.autoLayout();
     else {
       // terminals with no saved position (older spec) — park them at the
       // graph edges instead of stacking at the origin
-      const xs = unpositioned.map(n => n.x), ys = unpositioned.map(n => n.y);
+      const placed = unpositioned.filter(n => !lost.includes(n.id));
+      const xs = placed.map(n => n.x), ys = placed.map(n => n.y);
       if (xs.length) {
         const st = this.nodes.get('__start'), en = this.nodes.get('__end');
-        const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+        const cy = (Math.min(...ys) + Math.max(...ys)) / 2 + NODE_H / 2 - TERM_R;   // level with the middle
         if (st && !st.x && !st.y) { st.x = Math.min(...xs) - 140; st.y = cy; }
         if (en && !en.x && !en.y) { en.x = Math.max(...xs) + NODE_W + 140; en.y = cy; }
       }
-      this.fitView();
+      if (lost.length) this._place(lost);
+      if (!keepView) this.fitView();
     }
     this.render();
   }
@@ -152,6 +139,56 @@ export class Graph {
       edges,
       ...(Object.keys(layout).length ? { layout } : {}),
     };
+  }
+  // Steps without a position (just added here, by the CLI or by hand) go next
+  // to what they are wired to. Whatever comes later moves right to make room;
+  // nothing else changes place.
+  _place(ids) {
+    const GAP = 78, todo = new Set(ids), at = i => this.nodes.get(i);
+    const wires = this.edges.filter(e => at(e.a) && at(e.b));
+    const later = (id, seen = new Set()) => {
+      for (const e of wires) if (e.a === id && !seen.has(e.b)) { seen.add(e.b); later(e.b, seen); }
+      return seen;
+    };
+    while (todo.size) {
+      const id = [...todo].find(i => !wires.some(e => e.b === i && todo.has(e.a))) ?? [...todo][0];
+      const n = at(id);
+      const ps = wires.filter(e => e.b === id && !todo.has(e.a)).map(e => at(e.a));
+      const ss = wires.filter(e => e.a === id && !todo.has(e.b)).map(e => at(e.b));
+      const mid = l => l.reduce((t, m) => t + m.y + m.h / 2, 0) / l.length;
+      const rest = [...this.nodes.values()].filter(m => m !== n && !todo.has(m.id));
+      const right = l => Math.max(...l.map(m => m.x + m.w));
+      const back = ps.length && ss.length && Math.max(...ss.map(m => m.x)) < Math.min(...ps.map(m => m.x));
+      if (back) n.x = (ps[0].x + ss[0].x) / 2;          // a row running leftwards
+      else if (ps.length) n.x = right(ps) + GAP;
+      else if (ss.length) n.x = Math.min(...ss.map(m => m.x)) - GAP - n.w;
+      else n.x = rest.length ? right(rest) + GAP : 60;
+      n.y = (ps.length ? mid(ps) : ss.length ? mid(ss) : rest.length ? mid(rest) : 300) - n.h / 2;
+      todo.delete(id);
+      if (!back) {
+        const need = Math.max(0, ...ss.map(m => n.x + n.w + GAP - m.x));
+        if (need) for (const i of later(id)) if (!todo.has(i)) at(i).x += need;
+      }
+      for (let hit, i = 0; i < 200 && (hit = rest.find(m => n.x < m.x + m.w + 20 && m.x < n.x + n.w + 20
+        && n.y < m.y + m.h + 20 && m.y < n.y + n.h + 20)); i++) n.y = hit.y + hit.h + 46;
+    }
+  }
+  // fit everything, unless that makes it too small to work on: then this step
+  fitOr(id) {
+    this.fitView();
+    const n = this.nodes.get(id), r = this.svg.getBoundingClientRect(), s = .7;
+    if (!n || this.view.s >= .5 || !r.width) return;
+    this.view = { s, tx: r.width / 2 - (n.x + n.w / 2) * s, ty: r.height / 2 - (n.y + n.h / 2) * s };
+    this.renderView();
+  }
+  // pan just enough to bring a step into view
+  reveal(id) {
+    const n = this.nodes.get(id), r = this.svg.getBoundingClientRect(), { s } = this.view, M = 50;
+    if (!n || !r.width) return;
+    const x0 = n.x * s + this.view.tx, x1 = x0 + n.w * s, y0 = n.y * s + this.view.ty, y1 = y0 + n.h * s;
+    if (x1 > r.width - M) this.view.tx -= x1 - r.width + M; else if (x0 < M) this.view.tx += M - x0;
+    if (y1 > r.height - M) this.view.ty -= y1 - r.height + M; else if (y0 < M) this.view.ty += M - y0;
+    this.renderView();
   }
   // Columns by longest path from the start, rows ordered by their parents.
   // Deep chains would become one endless line, so those keep the snake.
@@ -222,10 +259,10 @@ export class Graph {
   }
   fitView() {
     if (!this.nodes.size) return;
-    const xs = [...this.nodes.values()].map(n => n.x), ys = [...this.nodes.values()].map(n => n.y);
-    const x0 = Math.min(...xs) - 110, y0 = Math.min(...ys) - 60;
-    const x1 = Math.max(...xs.map((x, i) => x + [...this.nodes.values()][i].w)) + 60;
-    const y1 = Math.max(...ys.map((y, i) => y + [...this.nodes.values()][i].h)) + 60;
+    const all = [...this.nodes.values()], M = 50;
+    const x0 = Math.min(...all.map(n => n.x - (n.kind === 'start' ? this._decoW(n) : 0))) - M;
+    const x1 = Math.max(...all.map(n => n.x + n.w + (n.kind === 'end' ? this._decoW(n) : 0))) + M;
+    const y0 = Math.min(...all.map(n => n.y)) - 60, y1 = Math.max(...all.map(n => n.y + n.h)) + 60;
     const r = this.svg.getBoundingClientRect();
     if (!r.width) return;
     this._fitted = true;      // until someone pans or zooms, resizing fits again
@@ -337,11 +374,20 @@ export class Graph {
       else if (stB === 'done') cls += ' done';
       else if (stB === 'failed') cls += ' fail';
       el.setAttribute('class', cls);
-      if (e.v) { this._edgeG.append(el); continue; }  // no hit path — not editable
+      const wire = document.createElementNS(NS, 'g');
+      wire.setAttribute('class', 'wire');
+      wire.dataset.a = e.a; wire.dataset.b = e.b;
       const hit = document.createElementNS(NS, 'path');
-      hit.setAttribute('d', p); hit.setAttribute('class', 'edge-hit');
+      hit.setAttribute('d', p); hit.setAttribute('class', `edge-hit${e.v ? ' v' : ''}`);
       hit.dataset.a = e.a; hit.dataset.b = e.b;
-      this._edgeG.append(hit, el);
+      wire.append(hit, el);
+      if (this.editable && !cls.includes('implied')) {
+        const m = this._curve(na, nb, .5);
+        wire.insertAdjacentHTML('beforeend', `<g class="plus" transform="translate(${m.x},${m.y})"
+          role="button" aria-label="add a step here"><title>add a step here</title>
+          <circle class="pad" r="16"/><circle r="9"/><path d="M-4 0H4M0 -4V4"/></g>`);
+      }
+      this._edgeG.append(wire);
     }
 
     // nodes
@@ -361,7 +407,7 @@ export class Graph {
         const deco = this.decor?.[n.kind] || [];
         const dir = n.kind === 'start' ? -1 : 1;   // left of start, right of end
         deco.forEach((label, i) => {
-          const w = Math.min(120, label.length * 6.6 + 16);
+          const w = chipW(label);
           const cx = n.w / 2, cy = n.h / 2 - (deco.length - 1) * 10 + i * 20;
           const d = document.createElementNS(NS, 'g');
           d.setAttribute('class', `deco ${n.kind}-deco`);
@@ -448,10 +494,42 @@ export class Graph {
         c.dataset.node = n.id; c.dataset.which = 'out';
         g.appendChild(c);
       }
+      if (this.editable && !['start', 'end', 'fork', 'join'].includes(n.kind))
+        g.insertAdjacentHTML('beforeend', `<g class="beside" transform="translate(${n.w / 2},${n.h})">
+          <title>run something at the same time as ${esc(n.id)}</title>
+          <rect class="pad" x="-60" y="-4" width="120" height="32"/><rect x="-39" y="6" width="78" height="18" rx="9"/>
+          <text y="18.5" text-anchor="middle">+ alongside</text></g>`);
+      const mark = this.marks[n.id];
+      if (mark) g.insertAdjacentHTML('beforeend', `<g class="mark ${mark.level}" transform="translate(${n.w - 3},3)">
+        <title>${esc(mark.text)}</title><circle r="8.5"/><text y="4" text-anchor="middle">!</text></g>`);
       this._nodeG.appendChild(g);
     }
     this._drawMinimap();
   }
+  _curve(na, nb, t) {   // a point on the wire
+    const [x0, y0, x1, y1, x2, y2, x3, y3] = this._edgePath(na, nb).match(/-?[\d.]+(?:e-?\d+)?/g).map(Number);
+    const u = 1 - t, q = (a, b, c, d) => u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+    return { x: q(x0, x1, x2, x3), y: q(y0, y1, y2, y3) };
+  }
+  // the wire near a screen position, for dropping things onto it
+  wireAt(cx, cy) {
+    const p = this._evPos({ clientX: cx, clientY: cy });
+    let best = null, near = 34;
+    for (const e of this.edges) {
+      const a = this.nodes.get(e.a), b = this.nodes.get(e.b);
+      if (!a || !b || (!e.v && a.kind === 'fork' && a.props?.branches?.length)) continue;
+      for (let t = .1; t < .95; t += .08) {
+        const q = this._curve(a, b, t), d = Math.hypot(q.x - p.x, q.y - p.y);
+        if (d < near) { near = d; best = e; }
+      }
+    }
+    return best;
+  }
+  aim(el) {   // light up what a drop would hit
+    if (this._aim === el) return;
+    this._aim?.classList.remove('aim'); this._aim = el; el?.classList.add('aim');
+  }
+  aimWire(e) { this.aim(e && this._edgeG.querySelector(`.wire[data-a="${e.a}"][data-b="${e.b}"]`)); }
   _edgePath(na, nb) {
     const p0 = this.socketPos(na, 'out'), p1 = this.socketPos(nb, 'in');
     const d = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
@@ -527,10 +605,20 @@ export class Graph {
       this._mode = 'pinch';
       return;
     }
-    if (sock && this.editable && sock.dataset.which === 'out') {
-      this._mode = 'connect';
-      this._from = sock.dataset.node;
-      return;
+    if (this.editable && ev.button === 0) {
+      const plus = t.closest?.('.plus'), side = t.closest?.('.beside');
+      if (plus || side) {
+        this._mode = 'press';
+        this._press = plus ? { between: [plus.parentNode.dataset.a, plus.parentNode.dataset.b] }
+          : { beside: nodeEl.dataset.id };
+        return;
+      }
+      if (sock?.dataset.which === 'out') {
+        this._mode = 'connect';
+        this._from = sock.dataset.node;
+        this._at0 = { x: ev.clientX, y: ev.clientY };
+        return;
+      }
     }
     if (nodeEl) {
       const id = nodeEl.dataset.id;
@@ -538,7 +626,8 @@ export class Graph {
         this._mode = 'drag';
         const n = this.nodes.get(id);
         const p = this._evPos(ev);
-        this._drag = { id, dx: p.x - n.x, dy: p.y - n.y };
+        this._drag = { id, dx: p.x - n.x, dy: p.y - n.y,
+          loose: !['start', 'end', 'fork', 'join'].includes(n.kind) && this.loose(id) };
         this.svg.style.cursor = 'grabbing';
       }
       this.sel = { type: 'node', id };
@@ -546,7 +635,7 @@ export class Graph {
       this.render();
       return;
     }
-    if (edgeHit) {
+    if (edgeHit && !edgeHit.classList.contains('v')) {
       this.sel = { type: 'edge', a: edgeHit.dataset.a, b: edgeHit.dataset.b };
       this.onSelect(this.sel);
       this.render();
@@ -589,24 +678,48 @@ export class Graph {
       const nx = p.x - this._drag.dx, ny = p.y - this._drag.dy;
       const n = this.nodes.get(this._drag.id);
       if (Math.abs(nx - n.x) + Math.abs(ny - n.y) > 2) this._drag.moved = true;
-      if (this._drag.moved) this.moveNode(this._drag.id, nx, ny);
+      if (this._drag.moved) {
+        this.moveNode(this._drag.id, nx, ny);
+        if (this._drag.loose) {
+          this._drag.onto = this.wireAt(ev.clientX, ev.clientY);
+          requestAnimationFrame(() => this._drag && this.aimWire(this._drag.onto));   // after the repaint
+        }
+      }
     } else if (this._mode === 'connect') {
       const n = this.nodes.get(this._from);
       const p0 = this.socketPos(n, 'out'), p1 = this._evPos(ev);
       const o = n.outSide === 'left' ? -1 : 1;
       const dx = Math.max(48, Math.abs(p1.x - p0.x) * 0.45);
       this._tempG.innerHTML = `<path class="temp-edge" d="M ${p0.x} ${p0.y} C ${p0.x + o * dx} ${p0.y}, ${p1.x - o * dx} ${p1.y}, ${p1.x} ${p1.y}"/>`;
+      const over = this._nodeUnder(ev);
+      this.aim(over && over.dataset.id !== this._from ? over : null);
     }
+  }
+  // the whole step is a target, not just its 12px socket
+  _nodeUnder(ev) {
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    return this.svg.contains(el) ? el.closest('.node') : null;
   }
   _up(ev) {
     this._pointers.delete(ev.pointerId);
-    if (this._mode === 'connect') {
-      const t = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.socket.in');
-      if (t && this._from !== t.dataset.node) this.addEdge(this._from, t.dataset.node);
-      this._tempG.innerHTML = '';
+    const mode = this._mode, from = this._from, drag = this._drag, press = this._press;
+    const over = this._nodeUnder(ev)?.dataset.id;
+    this._mode = null; this._drag = null; this._from = null; this._press = null;
+    this._tempG.innerHTML = '';
+    this.aim(null);
+    if (ev.type === 'pointerup') {
+      if (mode === 'press') this.onPick(press);
+      if (mode === 'connect') {
+        const far = Math.hypot(ev.clientX - this._at0.x, ev.clientY - this._at0.y) > 10;
+        if (over && over !== from) this.onConnect(from, over);
+        else if (!far) this.onPick({ after: from });             // tapped the socket
+        else if (!over && this.svg.contains(document.elementFromPoint(ev.clientX, ev.clientY)))
+          this.onPick({ from }, this._evPos(ev));                // pulled a wire into the open
+      }
     }
-    if (this._mode === 'drag' && this._drag?.moved) this.onChange();
-    this._mode = null; this._drag = null; this._from = null;
+    if (mode === 'drag' && drag?.moved) {
+      if (drag.onto) this.onSplice(drag.id, drag.onto.a, drag.onto.b); else this.onChange();
+    }
     this.svg.style.cursor = '';
     if (this._pointers.size < 2) this._pinch = null;
   }
@@ -627,6 +740,7 @@ export class Graph {
   }
 }
 
+const chipW = label => Math.min(120, label.length * 6.6 + 16);
 const clip = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
 // what a script does, not its preamble
 const firstLine = s => (s || '').split('\n').map(l => l.trim())

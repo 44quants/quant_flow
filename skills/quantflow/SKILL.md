@@ -23,9 +23,17 @@ Auth: the daemon requires `Authorization: Bearer $(cat
 
 1. **Draft** the YAML (reference below), or start from a working one:
    `qflow templates`, then `qflow new <id> -t <template>`.
+   To change an existing flow, prefer the edit commands over rewriting
+   YAML; they keep the wiring right and refuse an edit that breaks the flow:
+   `qflow tree <id>`, `qflow add <id> script name=x run='…' --after y`
+   (`--before`, `--beside` = parallel), `qflow set <id> x run=@job.sh`,
+   `qflow move|drop|copy|wire|unwire`, `qflow when`, `qflow notify`.
 2. **Validate** before installing — never install unvalidated YAML:
    `qflow validate <file>` or `POST :8400/api/flows/validate {"yaml": "…"}`
-   → `{ok, errors, warnings}`.
+   → `{ok, errors, warnings, problems}`; `problems` (and the CLI output)
+   name the step and, where there is one, the exact fix.
+   Try a single step with `qflow run <id> --step <name>`: it runs for real,
+   on copies of the files earlier steps left when they last worked.
 3. **Install**: `qflow install <file>` or `PUT :8400/api/flows/<id>` with
    `{"yaml": "…"}` or `{"flow": {<spec object>}}`. Both validate again.
 4. **Run through the daemon**: `POST :8400/api/flows/<id>/run` → `run_id`

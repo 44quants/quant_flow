@@ -55,14 +55,14 @@ function score(q, text) {
 }
 
 let paletteOpen = false;
-export async function palette(getItems) {
+export async function palette(getItems, { ask = 'run a flow, open a view…', title = 'command palette' } = {}) {
   if (paletteOpen || document.querySelector('.modal-wrap')) return;
   paletteOpen = true;
   const back = document.activeElement;
   const w = document.createElement('div');
   w.className = 'pal-wrap';
-  w.innerHTML = `<div class="pal" role="dialog" aria-label="command palette">
-    <div class="pal-in"><span>⟩</span><input placeholder="run a flow, open a view…" spellcheck="false" autocomplete="off" aria-label="command"></div>
+  w.innerHTML = `<div class="pal" role="dialog" aria-label="${esc(title)}">
+    <div class="pal-in"><span>⟩</span><input placeholder="${esc(ask)}" spellcheck="false" autocomplete="off" aria-label="command"></div>
     <div class="pal-list" role="listbox"></div>
     <div class="pal-foot"><kbd>↑↓</kbd> move <kbd>enter</kbd> go <kbd>esc</kbd> close</div></div>`;
   document.body.appendChild(w);
@@ -76,7 +76,7 @@ export async function palette(getItems) {
   };
   const paint = () => {
     const q = inp.value.trim().toLowerCase().replace(/\s+/g, '');
-    hits = q ? items.map(it => [score(q, it.label), it]).filter(x => x[0] >= 0)
+    hits = q ? items.map(it => [Math.max(score(q, it.label), it.deep ? score(q, it.hint) - 6 : -1), it]).filter(x => x[0] >= 0)
       .sort((a, b) => b[0] - a[0]).map(x => x[1]) : items;
     hits = hits.slice(0, 60); cur = 0;
     list.innerHTML = hits.map((h, i) => `<div class="pal-row" role="option" data-i="${i}"><i>${h.icon || ''}</i><span>${esc(h.label)}</span><em>${esc(h.hint || '')}</em></div>`).join('')
@@ -105,7 +105,10 @@ const KEYS = [
   ['ctrl k', 'command palette'], ['g f', 'flows'], ['g r', 'runs'], ['g t', 'triggers'],
   ['?', 'this sheet'], null,
   ['ctrl s', 'editor: save'], ['ctrl z', 'editor: undo'], ['ctrl shift z', 'editor: redo'],
-  ['f', 'canvas: fit to view'], ['l', 'editor: tidy layout'], ['del', 'editor: delete selection'],
+  ['a', 'editor: add the next step'], ['b', 'editor: add a step alongside'], ['t', 'editor: try this step'],
+  ['arrows', 'editor: walk between steps'], ['enter', 'editor: edit this step'], ['esc', 'editor: back to the canvas'],
+  ['ctrl d', 'editor: duplicate step'], ['del', 'editor: delete, the line stays connected'],
+  ['f', 'canvas: fit to view'], ['l', 'editor: tidy layout'],
 ];
 export function helpSheet() {
   if (document.querySelector('.modal-wrap')) return;

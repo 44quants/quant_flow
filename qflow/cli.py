@@ -3,10 +3,19 @@
     qflow list                    flows in the store
     qflow validate <id|file>      check a flow spec
     qflow new <id>                scaffold a flow in the store
+    qflow tree <id>               outline: steps in order, files they leave
+    qflow steps                   ready-made steps for `qflow add`
+    qflow add <id> <step>         add a step (--after, --before, --beside)
+    qflow set <id> <step> k=v     change a step (or the flow, without a step)
+    qflow move|drop|copy <id> <step>   rearrange; the line stays connected
+    qflow wire|unwire <id> a b    connect two steps by hand
+    qflow when <id> --daily 07:00 what starts the flow
+    qflow notify <id> desktop     who hears about it
     qflow edit <id>               open a flow spec in $EDITOR
     qflow install <file.yaml>     validate + install into the store
     qflow rm <id>                 delete a flow
     qflow run <id|file.yaml>      execute a flow in the foreground
+    qflow run <id> --step <name>  try one step on the files earlier steps left
     qflow runs                    recent run history
     qflow show <run_id>           run detail: per-node status + durations
     qflow logs <run_id> <node>    print a node's log
@@ -39,11 +48,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import __version__, spec
+from . import __version__, advice, spec
 from .config import CONF_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import RunHandle, run_flow
+from .engine.notify import load_secrets
 
 app = typer.Typer(help="QuantFlow · Local Agent Orchestration.", no_args_is_help=True)
 console = Console()
@@ -95,17 +105,28 @@ def _api_headers() -> dict:
 
 @app.command()
 def validate(ref: str = typer.Argument(..., help="flow id or spec file path")):
-    """Validate a flow YAML — schema, edges, lint warnings."""
-    r = spec.load(_resolve(ref))
-    for w in r.warnings:
-        err_console.print(f"[yellow]warn[/] {w}")
-    for e in r.errors:
-        err_console.print(f"[red]error[/] {e}")
+    """Check a flow: schema, wiring, and mistakes that are legal but not meant."""
+    path = _resolve(ref)
+    r = spec.load(path)
+    print_problems(ref, path.read_text())
     if r.ok and r.flow:
         n = len(r.flow.nodes)
         console.print(f"[green]✓[/] {r.flow.id} — {r.flow.name} · {n} node{'s' if n != 1 else ''}")
         return
     raise typer.Exit(1)
+
+
+def print_problems(ref: str, text: str, only: str | None = None) -> None:
+    """Problems with the command that fixes each; `only` = just this step's."""
+    for p in advice.check(text, set(load_secrets(CONF_DIR))):
+        if only and p["node"] != only and p["level"] != "error":
+            continue
+        color = "red" if p["level"] == "error" else "yellow"
+        where = f"[bold]{p['node']}[/]: " if p["node"] else ""
+        err_console.print(f"[{color}]{p['level']}[/] {where}{escape(p['msg'])}", soft_wrap=True)
+        if p.get("fix"):
+            err_console.print(f"     [dim]{p['fix']['label']}:[/] "
+                              f"{escape(advice.as_command(ref, p['fix']['op']))}", soft_wrap=True)
 
 
 def _all_flow_files() -> list[Path]:
@@ -133,7 +154,9 @@ def list_flows():
 
 @app.command()
 def run(ref: str = typer.Argument(..., help="flow id from the store, or a path to a .yaml"),
-        verbose: bool = typer.Option(False, "--verbose", "-v", help="stream node logs live")):
+        verbose: bool = typer.Option(False, "--verbose", "-v", help="stream node logs live"),
+        step: str = typer.Option("", "--step", "-s", help="run only this step, with the files "
+                                 "the steps before it left behind last time")):
     """Execute a flow in the foreground (sequential nodes)."""
     path = _resolve(ref)
     r = spec.load(path)
@@ -144,7 +167,12 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
             err_console.print(f"[red]error[/] {e}")
         raise typer.Exit(1)
     flow = r.flow
-    console.print(f"[bold]{flow.name}[/] [dim]({flow.id})[/] — {len(flow.nodes)} node(s)")
+    if step and (step not in flow.nodes or flow.nodes[step].kind in ("fork", "join")):
+        err_console.print(f"[red]no step '{escape(step)}'[/] — see 'qflow tree {ref}'")
+        raise typer.Exit(2)
+    verbose = verbose or bool(step)     # trying a step means wanting to see it
+    console.print(f"[bold]{flow.name}[/] [dim]({flow.id})[/] — "
+                  + (f"only {step}" if step else f"{len(flow.nodes)} node(s)"))
 
     def emit(ev: dict) -> None:
         t = ev["type"]
@@ -181,9 +209,15 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
 
     cfg = load()
     res = run_flow(flow, _db(), cfg.runs_dir, CONF_DIR, emit=emit, handle=handle,
-                   ollama_url=cfg.ollama_url, overhead=cfg.vram_overhead)
-    from .engine import notify
-    notify.run_done(flow, res, CONF_DIR, emit)
+                   ollama_url=cfg.ollama_url, overhead=cfg.vram_overhead,
+                   step=step or None)
+    if step:
+        root = Path(res["run_dir"]) / "artifacts" / step
+        for f in sorted(p for p in root.rglob("*") if p.is_file())[:20]:
+            console.print(f"  [dim]left[/] {f}", soft_wrap=True)
+    else:
+        from .engine import notify
+        notify.run_done(flow, res, CONF_DIR, emit)
     if res["status"] != "completed":
         raise typer.Exit(1)
 
@@ -197,6 +231,8 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
         return
     t = Table("run", "flow", "status", "trigger", "started", "took", box=None)
     for r in rows:
+        if r.get("trigger") == "step":
+            r["trigger"] = f"only {json.loads(r.get('trigger_payload') or '{}').get('step', '?')}"
         t.add_row(r["id"], r["flow_id"],
                   f"[{_status_color(r['status'])}]{r['status']}[/]",
                   r.get("trigger") or "manual",
@@ -540,12 +576,14 @@ def new(fid: str = typer.Argument(..., help="flow id (slug)"),
             err_console.print(f"[red]no template '{escape(template)}'[/] — see 'qflow templates'")
             raise typer.Exit(2)
         p.write_text(re.sub(r"\Aid: .*", f"id: {fid}", src.read_text()))
-        console.print(f"[green]✓[/] created {p} — 'qflow run {fid} -v'")
+        console.print(f"[green]✓[/] created {p}", soft_wrap=True)
+        console.print(f"  next: qflow tree {fid} · qflow run {fid} -v")
         return
     p.write_text(f'id: {fid}\nname: {fid}\nnodes:\n'
                  '  - id: first-step\n    kind: script\n    run: "echo hello"\n'
-                 'edges: []\n')
-    console.print(f"[green]✓[/] created {p} — edit it, or 'qflow run {fid}'")
+                 'edges:\n  - [start, first-step]\n  - [first-step, end]\n')
+    console.print(f"[green]✓[/] created {p}", soft_wrap=True)
+    console.print(f"  next: qflow set {fid} first-step run='…' · qflow add {fid} script")
 
 
 @app.command()
@@ -666,3 +704,6 @@ def doctor(flow: str = typer.Option(None, "--flow", "-f",
 def version():
     """Show version."""
     print(f"quantflow {__version__}")
+
+
+from . import cli_build  # noqa: E402,F401 — registers tree, add, set, move, when…
