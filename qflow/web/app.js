@@ -1,7 +1,7 @@
 // QuantFlow SPA — router, flows, editor, live runs, schedule.
 import { Graph } from './graph.js';
 import { esc, clock, stamp, ago, fmtDur, fmtSize, toast, palette, globalKeys, typing,
-         thumb, history as runStrip } from './ui.js';
+         thumb, history as runStrip, fmtWh, fmtCost, energyTip, splitModel } from './ui.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
@@ -69,7 +69,7 @@ async function boot() {
   const me = await fetch('/api/me');
   if (me.status === 401) { showLogin(); return; }
   authOk = true;
-  api.get('/api/models').then(r => { models = r.models || []; paletteRepaint?.(); });
+  loadModels();
   refreshVram();
   if (!boot.once) {   // boot runs again after a mid-session re-login
     boot.once = true;
@@ -105,7 +105,16 @@ async function commands() {
   ];
 }
 
-let models = [];
+let models = [];   // {name, ref: what goes into a step, runtime, state: down|loading|ready|other, …}
+async function loadModels() {
+  const r = await api.get('/api/models');
+  if (r.models) models = r.models.map(m => ({ ref: `ollama/${m.name}`, runtime: 'ollama', state: 'ready', ...m }));
+  paletteRepaint?.();
+}
+// size for ollama's models; a server looks after its own memory, there its state matters
+const modelHint = m => m.footprint_gb ? `${m.footprint_gb} GiB`
+  : m.state === 'ready' ? 'running' : m.state === 'loading' ? 'loading'
+  : m.state === 'other' ? 'address in use' : m.can_start ? 'on demand' : 'not running';
 let vramState = {};
 
 // ---------------------------------------------------------------- SSE
@@ -402,14 +411,24 @@ async function viewRuns() {
   const stale = guard();
   setNav('runs');
   const page = $('#page');
-  page.innerHTML = `<div class="screen"><h1>Runs</h1><div id="rwrap"></div></div>`;
+  page.innerHTML = `<div class="screen"><div class="page-head"><h1>Runs</h1><div id="bill"></div></div><div id="rwrap"></div></div>`;
+  let conf = {};
+  const paintBill = async () => {
+    const e = await api.get('/api/energy');
+    if (stale() || !e.settings) return;      // a daemon from before the meter
+    conf = e.settings;
+    const top = (e.flows || []).slice(0, 8).map(f => `${f.flow_name || f.flow_id}: ${fmtWh(f.wh)}${f.cost != null ? ` · ${fmtCost(f.cost, conf)}` : ''}`);
+    $('#bill').innerHTML = `${e.runs ? `<span title="${esc(top.join('\n'))}">last ${e.days} days <b>${fmtWh(e.wh)}</b>${e.cost != null ? ` · <b>${esc(fmtCost(e.cost, conf))}</b>` : ''}</span>` : ''}
+      <button class="quiet" id="price">${conf.price_kwh ? `${conf.price_kwh} ${esc(conf.currency)}/kWh` : 'set a price per kWh'}</button>`;
+    $('#price').onclick = async () => { if (await askPrice(conf)) { paintBill(); paint(); } };
+  };
   // page one repaints live (running rows tick); older pages are static
   // history appended via the keyset cursor — "load more" at the bottom
   let firstPage = [], older = [], hasMore = false, olderHasMore = false;
   // server-side sort — keyset pagination only applies to the default order
   const SORTS = { run: 'name', status: 'status', trigger: 'trigger',
-                  time: 'duration', started: 'started', finished: 'finished' };
-  const DIR0 = { time: 'desc', started: 'desc', finished: 'desc' };
+                  time: 'duration', energy: 'energy', started: 'started', finished: 'finished' };
+  const DIR0 = { time: 'desc', energy: 'desc', started: 'desc', finished: 'desc' };
   let sort = { k: 'created', d: 'desc' };   // k ∈ SORTS | 'created'
   const rowHtml = (r, active, queue) => {
     const qpos = (queue || []).find(x => x.run_id === r.id)?.position;
@@ -419,6 +438,7 @@ async function viewRuns() {
     <td><span class="st ${r.status}" title="${esc(r.error || '')}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
     <td class="trig">${r.trigger === 'step' ? `only ${esc(parse(r.trigger_payload).step)}` : esc(r.trigger || 'manual')}</td>
     <td class="rundur">${queued ? 'queued' : fmtDur(Math.max(0, (Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.started_at || r.created_at)))}</td>
+    <td class="runwh" title="${r.energy ? esc(energyTip(r.energy) + (r.gpu_w_max ? `, peak ${Math.round(r.gpu_w_max)} W` : '')) : 'not measured'}">${r.energy ? `${fmtWh(r.energy.wh)}${r.energy.cost != null ? `<span class="runsub">${esc(fmtCost(r.energy.cost, conf))}</span>` : ''}` : '—'}</td>
     <td>${stamp(r.started_at || r.created_at)}</td>
     <td title="${stamp(r.finished_at)}">${r.finished_at ? ago(r.finished_at) : '—'}</td>
     <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>`
@@ -430,8 +450,9 @@ async function viewRuns() {
     const sorted = sort.k !== 'created';
     const url = `/api/runs?limit=${sorted ? 500 : 50}` +
       (sorted ? `&sort=${SORTS[sort.k]}&dir=${sort.d}` : '');
-    const { runs, active = [], queue, has_more } = await api.get(url);
+    const { runs, active = [], queue, has_more, energy } = await api.get(url);
     if (!authOk || stale() || !runs) return;
+    if (energy) conf = energy;
     firstPage = runs; hasMore = older.length ? olderHasMore : (!!has_more && !sorted);
     const w = $('#rwrap');
     if (!runs.length && !older.length) {
@@ -440,9 +461,9 @@ async function viewRuns() {
         <div class="meta">Open <a href="#/flows">Flows</a> and press ▶ run. Every run keeps its logs and artifacts here.</div></div>`;
       return;
     }
-    w.innerHTML = `<table class="rtable"><tr>${th('run', 'run')}${th('status', 'status')}${th('trigger', 'trigger')}${th('time', 'time')}${th('started', 'started')}${th('finished', 'finished')}<th></th></tr>
+    w.innerHTML = `<table class="rtable"><tr>${th('run', 'run')}${th('status', 'status')}${th('trigger', 'trigger')}${th('time', 'time')}${th('energy', 'energy')}${th('started', 'started')}${th('finished', 'finished')}<th></th></tr>
       ${runs.concat(older).map(r => rowHtml(r, active, queue)).join('')}
-      ${hasMore ? `<tr><td colspan="7" class="more-cell"><button class="go" id="load-more">▾ load older runs</button></td></tr>` : ''}</table>`;
+      ${hasMore ? `<tr><td colspan="8" class="more-cell"><button class="go" id="load-more">▾ load older runs</button></td></tr>` : ''}</table>`;
     w.querySelectorAll('th[data-s]').forEach(h => h.onclick = () => {
       const k = h.dataset.s;
       sort = { k, d: sort.k === k ? (sort.d === 'asc' ? 'desc' : 'asc') : (DIR0[k] || 'asc') };
@@ -466,12 +487,40 @@ async function viewRuns() {
       await api.post(`/api/runs/${b.dataset.cancel}/cancel`); paint();
     });
   };
-  await paint();
+  await Promise.all([paint(), paintBill()]);
   if (stale()) return;
   const soon = debounce(paint, 120);   // run_done + queue arrive back to back
-  const es = subscribe(ev => { if (ev.type?.startsWith('run_') || ev.type === 'queue' || ev.type === 'trigger_fire') soon(); });
+  const es = subscribe(ev => { if (ev.type === 'run_done') paintBill(); if (ev.type?.startsWith('run_') || ev.type === 'queue' || ev.type === 'trigger_fire') soon(); });
   const tick = setInterval(paint, 5000);  // running rows: the time column ticks
   return () => { es.close(); clearInterval(tick); };
+}
+
+function askPrice(conf) {
+  return new Promise(res => {
+    const w = el('div', 'modal-wrap');
+    w.innerHTML = `<div class="modal"><h4>what electricity costs</h4>
+      <p>Turns watt-hours into money, for past runs too.</p>
+      <label class="m-lbl">price per kWh<span class="m-two"><input class="m-in" id="e-price" type="number" min="0" step="any" placeholder="0.30" value="${conf.price_kwh || ''}">
+        <input class="m-in" id="e-cur" maxlength="8" placeholder="€" aria-label="currency" value="${esc(conf.currency || '')}"></span></label>
+      <label class="m-lbl">rest of the PC, watts<input class="m-in" id="e-rest" type="number" min="0" step="any" placeholder="0" value="${conf.rest_w || ''}"></label>
+      <p class="muted">Only the graphics cards can be measured. Processor, board, fans and the power supply's own losses often add 100–200 W while a run goes on; a socket meter tells.</p>
+      <div class="m-err"></div>
+      <div class="m-btns"><button class="go" data-x="0">cancel</button><button class="go primary" data-x="1">save</button></div></div>`;
+    document.body.appendChild(w);
+    const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
+    const save = async () => {
+      const { status, data } = await api.put('/api/energy', { price_kwh: parseFloat($('#e-price').value) || 0,
+        currency: $('#e-cur').value, rest_w: parseFloat($('#e-rest').value) || 0 });
+      if (status === 200) done(true); else w.querySelector('.m-err').textContent = data.error || 'could not save';
+    };
+    const kd = e => { if (e.key === 'Escape') done(false); if (e.key === 'Enter') { e.preventDefault(); save(); } };
+    document.addEventListener('keydown', kd);
+    w.onclick = e => {
+      if (e.target === w) return done(false);
+      const b = e.target.closest('[data-x]'); if (b) b.dataset.x === '1' ? save() : done(false);
+    };
+    $('#e-price').focus();
+  });
 }
 
 async function viewRun(id) {
@@ -494,7 +543,16 @@ async function viewRun(id) {
       await api.post(`/api/runs/${id}/stop`); load();
     }
   });
-  const mon = new Monitor($('#monitor'));
+  let used = null, conf = null;        // energy so far, from the daemon's meter
+  const usedHtml = () => used ? ` · <span title="${esc(energyTip(used))}">${fmtWh(used.wh)}${used.cost != null ? ` · ${esc(fmtCost(used.cost, conf))}` : ''}</span>` : '';
+  const mon = new Monitor($('#monitor'), s => {
+    const dur = $('.loghdr .lh-dur');       // the header is painted on events only
+    if (dur && startedAt[focus]) dur.textContent = fmtDur(Date.now() - startedAt[focus]);
+    const r = s.runs?.[id];
+    if (!r?.energy) return;
+    used = r.energy; conf = s.energy;
+    const u = $('.loghdr .lh-used'); if (u) u.innerHTML = usedHtml();
+  });
   mon.start();
   // follow mode — Google-Maps-style: camera + trace track the running node;
   // manual pan/zoom/minimap nav or explicitly picking a node drops it
@@ -538,7 +596,7 @@ async function viewRun(id) {
   let focus = null, runDone = false, liveNid = null;  // trace tail state
   // "live view" = !pinned && stick (following, parked at the bottom);
   // scrolling up drops out of live, scrolling to bottom or the eye resumes
-  const offsets = {}, startedAt = {}, durOf = {};  // nid -> next line / start ms / final s
+  const offsets = {}, startedAt = {}, durOf = {}, whOf = {};  // nid -> next line / start ms / final s / Wh
   let logSeq = 0;
   let lastNodes = [], lastStatus = '', lastFinTs = ''; // latest node_results + run status
   const t0 = Date.now();
@@ -669,8 +727,8 @@ async function viewRun(id) {
     for (const n of nodes.slice().sort((a, b) =>
       String(a.finished_at || '').localeCompare(String(b.finished_at || '')))) {
       const ts = clock(n.finished_at || n.started_at);
-      const dur = JSON.parse(n.detail_json || '{}').duration_s;
-      if (n.status === 'done') feed('ev ok', n.node_id, `✓ done${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
+      const { duration_s: dur, gpu_wh: wh } = JSON.parse(n.detail_json || '{}');
+      if (n.status === 'done') feed('ev ok', n.node_id, `✓ done${dur != null ? ' ' + fmtDur(dur * 1000) : ''}${wh >= 0.1 ? ` · ${fmtWh(wh)}` : ''}`, ts);
       else if (n.status === 'failed') feed('ev err', n.node_id, `✕ failed${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
       else if (n.status === 'aborted') feed('ev warn', n.node_id, '■ aborted', ts);
       else if (n.status === 'running') feed('ev run', n.node_id, '▸ running…', ts);
@@ -725,9 +783,12 @@ async function viewRun(id) {
     // real node start times + durations come from node_results — status.json lacks them
     for (const n of lastNodes) {
       if (n.started_at) startedAt[n.node_id] = Date.parse(n.started_at);
-      const du = JSON.parse(n.detail_json || '{}').duration_s;
+      const { duration_s: du, gpu_wh: wh } = JSON.parse(n.detail_json || '{}');
       if (du != null) durOf[n.node_id] = du;
+      if (wh != null) whOf[n.node_id] = wh;
     }
+    if (d.run.energy) used = d.run.energy;
+    conf ??= d.energy;
     const done = !['running', 'queued', 'pending'].includes(d.run.status);
     runDone = done;
     // follow defaults on for live runs, off once finished — then re-centers
@@ -743,8 +804,8 @@ async function viewRun(id) {
     runEnd = done && d.run.finished_at ? Date.parse(d.run.finished_at) : 0;
     const el_ = Math.max(0, ((runEnd || Date.now()) - runStart) / 1000 | 0);
     const focusRun = focus && states[focus]?.status === 'running' && startedAt[focus];
-    const focusDur = focusRun ? ` · running ${fmtDur(Date.now() - startedAt[focus])}`
-      : (durOf[focus] != null ? ` · took ${fmtDur(durOf[focus] * 1000)}` : '');
+    const focusDur = focusRun ? ` · running <span class="lh-dur">${fmtDur(Date.now() - startedAt[focus])}</span>`
+      : (durOf[focus] != null ? ` · took ${fmtDur(durOf[focus] * 1000)}${whOf[focus] >= 0.1 ? `, ${fmtWh(whOf[focus])}` : ''}` : '');
     const cur = focus ? `<span class="lh-focus">${pinned ? 'pinned' : 'watching'} <b style="color:${ncol(focus)}">${esc(focus)}</b>${focusDur}</span>` : '';
     const stopBtn = done ? `<button class="go lh-stop" id="hdr-again" title="${onlyStep ? `run only ${esc(onlyStep)} again` : 'run this flow again'}">↻ again</button>` : `<button class="go danger lh-stop" id="hdr-stop" title="kill this run">■ stop</button>`;
     const fname = (d.run.flow_name || d.run.flow_id) + (onlyStep ? ` · only ${onlyStep}` : '');
@@ -754,7 +815,7 @@ async function viewRun(id) {
       : `<span class="lh-running"><i class="pdot"></i>${esc(d.run.status)}</span>`;
     hdr = `<div class="lh-top"><span class="lh-id"><b>${esc(fname)}</b></span>` +
       `<span class="lh-right"><span class="lh-live-slot">${liveCtl()}</span><span class="elapsed">${elapsed(el_)}</span>${stopBtn}</span></div>` +
-      `<div class="lh-sub">${subSt}${cur ? ' · ' + cur : ''}</div>` +
+      `<div class="lh-sub">${subSt}<span class="lh-used">${usedHtml()}</span>${cur ? ' · ' + cur : ''}</div>` +
       (d.run.error ? `<div class="lh-err">${esc(d.run.error)}</div>` : '');
     document.title = `${done ? { completed: '✓', failed: '✕' }[d.run.status] || '■' : '▶'} ${fname} · QuantFlow`;
     if (!$('#trace')) { shell(); replay(); } else $('.loghdr').innerHTML = hdr;
@@ -817,8 +878,9 @@ async function viewRun(id) {
 
 // ---------------------------------------------------------------- btop monitor
 class Monitor {
-  constructor(box) {
+  constructor(box, onSample = () => {}) {
     this.box = box;
+    this.onSample = onSample;
     this.timer = null;
     this.hist = { g0: [], g1: [], cpu: [], rx: [], tx: [] };
   }
@@ -827,7 +889,7 @@ class Monitor {
   async tick() {
     if (document.hidden) return;   // nobody's looking — don't wake nvidia-smi
     const s = await api.get('/api/sys');
-    if (s.ts && this.timer) this.render(s);
+    if (s.ts && this.timer) { this.render(s); this.onSample(s); }
   }
   spark(vals, max, color) {
     if (vals.length < 2) return '';
@@ -870,9 +932,16 @@ class Monitor {
       <div class="row2"><span>disk r</span><span class="v">${fmb(s.disk?.r_mbs)}M/s</span></div>
       <div class="row2"><span>disk w</span><span class="v">${fmb(s.disk?.w_mbs)}M/s</span></div>
       ${this.spark(this.hist.rx, Math.max(100, ...this.hist.rx), 'var(--accent)')}</div>`);
-    const oc = (s.ollama || []).map(m =>
-      `<span class="oc">${esc(m.name.split(':')[0])} · ${m.vram_gb} GiB</span>`).join('') || '<span class="muted">idle</span>';
-    h.push(`<div class="mon grow"><h5>ollama resident</h5><div>${oc}</div></div>`);
+    // whoever holds a model: ollama, Basalt, llama.cpp… (`ollama`: a daemon from before)
+    const oc = (s.loaded || (s.ollama || []).map(m => ({ runtime: 'ollama', ...m }))).map(m => {
+      const mem = [m.vram_gb > 0 && `${m.vram_gb} GiB`, m.ram_gb >= 1 && `${m.ram_gb} GiB RAM`].filter(Boolean).join(' + ');
+      const now = m.state === 'loading' ? 'loading…' : m.state === 'empty' ? 'no model loaded'
+        : m.phase ? `${m.phase}${m.tok_s != null ? ` · <b>${m.tok_s} tok/s</b>` : ''}` : 'idle';
+      return `<div class="oc ${m.phase || m.state === 'loading' ? 'busy' : ''}" title="${esc(m.name)}${m.ctx_used ? `\n${m.ctx_used.toLocaleString()} tokens in context` : ''}">
+        <div class="oc-n"><i>${esc(m.runtime)}</i>${esc(m.name.split('/').pop())}</div>
+        <div class="oc-s">${mem}${s.loaded ? `${mem ? ' · ' : ''}${now}` : ''}</div></div>`;
+    }).join('') || '<span class="muted">none — the next agent loads its own</span>';
+    h.push(`<div class="mon grow"><h5>models in memory</h5><div class="ocs">${oc}</div></div>`);
     this.box.innerHTML = h.join('');
   }
 }
@@ -1095,8 +1164,8 @@ async function viewEditor(fid) {
   const pick = (at, pos) => palette(() => [
     ...library.filter(s => !at.beside || s.id !== 'parallel').map(s =>
       ({ icon: ICON[s.kind], label: s.name, hint: s.hint, deep: true, run: () => add(s.id, at, pos) })),
-    ...models.map(m => ({ icon: '⟩', label: `Ask an agent on ${m.name}`, hint: `${m.footprint_gb} GiB`,
-      run: () => add('agent', at, pos, { model: `ollama/${m.name}` }) })),
+    ...models.map(m => ({ icon: '⟩', label: `Ask an agent on ${m.name}`, hint: m.runtime === 'ollama' ? modelHint(m) : `${m.runtime} · ${modelHint(m)}`,
+      run: () => add('agent', at, pos, { model: m.ref }) })),
   ], { title: 'add a step', ask: at.beside ? `what should run alongside ${at.beside}?`
     : at.between ? `what comes between ${at.between.join(' and ')}?`
     : at.after || at.from ? `what comes after ${at.after || at.from}?` : 'what comes last?' });
@@ -1248,6 +1317,7 @@ async function viewEditor(fid) {
   $('#f-name').oninput = () => { flow.name = $('#f-name').value || flow.id; g.onChange(); };
   paletteRepaint = paintPalette;
   pollPulls();  // pick up pulls already in flight
+  loadModels();  // servers come and go
 
   const bb = $('#blocksbar'), foldBtn = $('#quants-fold');
   const setFold = on => {
@@ -1261,11 +1331,15 @@ async function viewEditor(fid) {
   function paintPalette() {
     const pm = $('#pal-models');
     pm.innerHTML = models.length ? '' : '<div class="muted" style="font-size:11px">ollama unreachable</div>';
+    const several = new Set(models.map(m => m.runtime)).size > 1;
+    let group = '';
     for (const m of models) {
+      if (several && m.runtime !== group) pm.appendChild(el('div', 'pal-rt', esc(group = m.runtime)));
       const it = el('div', 'pal-item'); it.tabIndex = 0; it.setAttribute('role', 'button');
       it.dataset.new = 'agent';
-      it.dataset.model = m.name;
-      it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${m.footprint_gb} GiB</span><div class="sub">${m.name.split(':')[1] || ''} · ${m.quant}</div>`;
+      it.dataset.model = m.ref;
+      it.title = m.name;
+      it.innerHTML = `⟩ ${esc(m.name.split(':')[0])}<span class="gb">${modelHint(m)}</span><div class="sub">${esc([m.name.split(':')[1], m.quant].filter(Boolean).join(' · '))}</div>`;
       pm.appendChild(it);
     }
     $('#pull-zone').innerHTML = `
@@ -1287,7 +1361,7 @@ async function viewEditor(fid) {
     };
     // click: next step after the selection. drag: onto a wire, or anywhere.
     document.querySelectorAll('.pal-item').forEach(item => {
-      const set = item.dataset.model ? { model: `ollama/${item.dataset.model}` } : undefined;
+      const set = item.dataset.model ? { model: item.dataset.model } : undefined;
       item.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); add(item.dataset.new, nextTo(), null, set); } };
       item.onpointerdown = ev => {
         if (ev.button !== 0) return;
@@ -1572,7 +1646,6 @@ async function viewEditor(fid) {
       bindStep(n); bindTry(n.id);
       return;
     }
-    const stripped = (p.model || '').replace(/^ollama\//, ''), known = !stripped || models.some(m => m.name === stripped);
     const net = agent ? box.net !== 'none' : box.net === 'full';
     const set = [p.description && 'description', !agent && p.workdir && 'folder', +p.timeout_min && `${p.timeout_min} min limit`, p.produces?.length && 'files to keep',
       box.write?.length && 'writable folders', box.env?.length && 'secrets', box.open && 'no sandbox'].filter(Boolean);
@@ -1581,11 +1654,7 @@ async function viewEditor(fid) {
       ${agent ? `
         <div class="field"><label for="p-prompt">what should it do?</label><textarea id="p-prompt" rows="6">${esc(p.prompt || '')}</textarea></div>
         <div id="p-src" class="field"></div>
-        <div class="field"><label>model</label><select id="p-model">
-          <option value="">the agent's own choice</option>
-          ${known ? '' : `<option value="${esc(p.model)}" selected>${esc(stripped)} (not installed here)</option>`}
-          ${models.map(m => `<option value="ollama/${esc(m.name)}" ${m.name === stripped ? 'selected' : ''}>${esc(m.name)} · ${m.footprint_gb} GiB</option>`).join('')}
-        </select></div>
+        <div class="field" id="p-on"></div>
         <div class="field"><label>persona</label><input id="p-agent" value="${esc(p.agent || '')}" placeholder="opencode agent name, optional"></div>${folder}`
       : `<div class="field"><label for="p-run">command</label><div class="codeedit"><pre class="code-hl"><code id="p-run-hl"></code></pre><textarea id="p-run" rows="4" spellcheck="false">${esc(p.run || '')}</textarea></div></div>
         <div id="p-src" class="field"></div>`}
@@ -1617,8 +1686,9 @@ async function viewEditor(fid) {
       sb.env = csv($('#p-sbenv').value);
       g.render(); g.onChange();
     };
+    if (agent) paintModel(p, apply);
     const mainField = $('#p-run,#p-prompt');
-    pb.querySelectorAll('input:not(#p-id),select,textarea').forEach(i => { i.onchange = apply; });
+    pb.querySelectorAll('input:not(#p-id),textarea').forEach(i => { i.onchange = apply; });
     mainField.addEventListener('input', debounce(() => { if (mainField.isConnected) apply(); }, 350));   // hints follow the typing
     bindSeg('p-onfail', v => { p.on_fail = v; g.onChange(); });
     bindSeg('p-net', v => {
@@ -1635,6 +1705,33 @@ async function viewEditor(fid) {
     pb.querySelector('.more').ontoggle = e => { moreOpen = e.target.open; };
     if (!agent) wireCode($('#p-run'), $('#p-run-hl'));
     bindStep(n); bindTry(n.id); paintSources(n.id);
+  }
+  // which program runs the model, then which of its models
+  function paintModel(p, apply) {
+    const box = $('#p-on'); if (!box) return;
+    let [on, name] = splitModel(p.model);
+    if (!on && (!name || models.some(m => m.ref === `ollama/${name}`))) on = 'ollama';
+    const there = [...new Set(['ollama', ...models.map(m => m.runtime), on || 'other'])];
+    const mine = models.filter(m => m.runtime === (on || 'other')), now = mine.find(m => m.name === name);
+    const says = !on ? "one of opencode's own providers, set up in its opencode.json"
+      : on === 'ollama' ? '' : !now ? 'no such server is running or set up in config.toml'
+      : now.state === 'ready' ? 'running now, and left running afterwards'
+      : now.state === 'other' ? 'another model has its address right now; the step fails unless that one is stopped'
+      : now.state === 'loading' ? 'loading right now'
+      : now.can_start ? 'started when this step needs it, stopped when no later step does. Ollama’s models make room first.'
+      : 'not running, and nothing says how to start it: the step will fail';
+    box.innerHTML = `${there.length > 1 ? `<label>runs on</label>${seg('p-rt', on || 'other', there.map(r => [r, esc(r === 'other' ? 'opencode' : r)]))}` : ''}
+      <label for="p-model" class="p-mlabel">model</label><select id="p-model">
+        ${on === 'ollama' ? '<option value="">the agent\'s own choice</option>' : ''}
+        ${name && !now ? `<option value="${esc(p.model)}" selected>${esc(name)}${on === 'ollama' ? ' (not installed here)' : ''}</option>` : ''}
+        ${mine.map(m => `<option value="${esc(m.ref)}" ${m === now ? 'selected' : ''}>${esc(m.name)} · ${esc(modelHint(m))}</option>`).join('')}
+      </select>${says ? `<div class="muted small">${esc(says)}</div>` : ''}`;
+    $('#p-model').onchange = () => { apply(); paintModel(p, apply); };
+    bindSeg('p-rt', v => {
+      const of = models.filter(m => m.runtime === v);
+      if (v !== 'other') p.model = v === 'ollama' ? '' : (of.find(m => m.state === 'ready') || of[0])?.ref || '';
+      paintModel(p, apply); g.render(); g.onChange();
+    });
   }
   const tryHtml = hint => `<div class="try"><button class="go" id="try" title="t — saves the flow, then ${esc(hint)}">▶ try this step</button>
     <span class="muted small">${hint}</span><div id="tryout"></div></div>`;
@@ -1883,9 +1980,8 @@ async function pollPulls() {
     .filter(([n, p]) => p.status === 'success' && !seenPullDone.has(n));
   if (newSuccess.length) {
     newSuccess.forEach(([n]) => seenPullDone.add(n));
-    models = (await api.get('/api/models')).models || models;
+    await loadModels();
     if (paletteRepaint) {
-      paletteRepaint();
       const box2 = $('#pulls');
       if (box2) box2.innerHTML = renderPulls(pulls);
     }

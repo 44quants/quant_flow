@@ -14,8 +14,10 @@ import re
 import shlex
 from pathlib import Path
 
+from ..servers import Registry, Server, opencode
 from ..spec import Flow, Node
 from . import notify, sandbox
+from .vram import served
 
 
 class _Live(str):
@@ -37,15 +39,15 @@ def _dq(text: str) -> str:
     return '"' + re.sub(r"\\(\$(?:QFLOW_RUN_ID|RUN_DIR)\b)", r"\1", esc) + '"'
 
 
-def _cmd(node: Node) -> list[str]:
+def _cmd(node: Node, server: Server | None = None) -> list[str]:
     if node.kind == "script":
         return ["bash", "-c", node.run]
     if node.kind == "agent":
-        cmd = ["opencode", "run", "--auto"]
+        cmd = ["opencode", "run", *(["--standalone"] if server else []), "--auto"]
         if node.agent:
             cmd += ["--agent", node.agent]
         if node.model:
-            cmd += ["--model", node.model]
+            cmd += ["--model", server.ref if server else node.model]
         prompt = node.prompt or "Run your full cycle according to your instructions."
         cmd += [_Live(re.sub(r"\$\{?QFLOW_ARTIFACTS\b\}?", f"$RUN_DIR/artifacts/{node.id}",
                              re.sub(r"\$\{?QFLOW_RUN_DIR\b\}?", "$RUN_DIR", prompt)))]
@@ -53,7 +55,7 @@ def _cmd(node: Node) -> list[str]:
     return []
 
 
-def _node_fn(node: Node, flow: Flow) -> str:
+def _node_fn(node: Node, flow: Flow, servers: Registry) -> str:
     """Emit a bash function that runs one node (sandboxed if possible)."""
     nid = node.id
     if node.kind == "notify":
@@ -74,8 +76,10 @@ def _node_fn(node: Node, flow: Flow) -> str:
   # {nid} — notify node ({node.channel}) — daemon-side in the engine, inlined here
   {body}
 }}"""
-    cmd = _cmd(node)
+    server = servers.find(node.model) if node.kind == "agent" else None
+    cmd = _cmd(node, server)
     env = {
+        "PATH": "$PATH", "HOME": "$HOME",       # as in the engine; else only /usr/bin is found
         "QFLOW_RUN_ID": "$QFLOW_RUN_ID",
         "QFLOW_RUN_DIR": "$RUN_DIR",
         "QFLOW_ARTIFACTS": f"$RUN_DIR/artifacts/{nid}",
@@ -83,13 +87,25 @@ def _node_fn(node: Node, flow: Flow) -> str:
     }
     for name in node.sandbox.get("env", []) or []:
         env[name] = f"${name}"
+    guards = ""
+    if server:
+        extra = opencode(server, server.model, server.num_ctx)
+        if n := server.api_key_env:
+            env[n] = f"${n}"
+            guards += f'  export {n}="${{{n}:?key for {server.name}}}"\n'
+        if node.sandbox.get("open") or not sandbox.available():
+            cmd = ["env", *(f"{k}={v}" for k, v in extra.items()), *cmd]
+        env |= extra
+        guards += ("  need_server " + " ".join(shlex.quote(x) for x in (
+            server.base, server.start, server.stop)) + " || return 1\n")
+    elif node.kind == "agent" and any(served(n.model) for n in flow.nodes.values()):
+        guards += "  drop_server\n"       # it would leave ollama no video memory
     tools = sandbox.tool_names(node)
     tools_dir = f"$RUN_DIR/.tools/{nid}"
     argv, _, sandboxed = sandbox.wrap(cmd, node, Path("$RUN_DIR"), env,
                                       inline_env=True, tools_dir=Path(tools_dir))
     argv_s = " ".join(_q(a) for a in argv)
     timeout_s = int(node.timeout_min * 60)
-    guards = ""
     for name in node.sandbox.get("env", []) or []:
         guards += f'  export {name}="${{{name}:?required env {name} — see secrets store}}"\n'
     if tools and sandboxed:
@@ -145,7 +161,36 @@ def _fork_bash(flow: Flow, fork: Node) -> str:
     return "\n".join(out)
 
 
-def to_bash(flow: Flow) -> str:
+_SERVER_FN = """
+# Model servers: started when a step needs one, stopped when the script ends or
+# a step needs something else. One that was already up is used and left alone.
+# What we started is kept in a file, because branches run in subshells.
+SERVER="$RUN_DIR/.server"
+server_up() { curl -fsS -m 3 "$1/health" 2>/dev/null | grep -qv '"loaded": *false'; }
+drop_server() {
+  [ -f "$SERVER" ] || return 0
+  { read -r _; read -r _pid; read -r _stop; } < "$SERVER"; rm -f "$SERVER"
+  [ -z "$_stop" ] || bash -c "$_stop" >/dev/null 2>&1
+  kill "$_pid" 2>/dev/null || true
+}
+need_server() {  # url, start command, stop command
+  if [ -f "$SERVER" ]; then
+    [ "$(head -n 1 "$SERVER")" != "$1 $2" ] || return 0
+    drop_server
+  elif server_up "$1"; then return 0; fi
+  [ -n "$2" ] || { echo "nothing answers at $1" >&2; return 1; }
+  if command -v ollama >/dev/null; then ollama ps | awk 'NR > 1 {print $1}' | xargs -r -n 1 ollama stop; fi
+  echo "starting: $2"; bash -c "exec $2" >> "$RUN_DIR/logs/server.log" 2>&1 &
+  printf '%s\\n' "$1 $2" "$!" "$3" > "$SERVER"
+  for _ in $(seq 1 300); do server_up "$1" && return 0; sleep 2; done
+  echo "$1 did not come up, see $RUN_DIR/logs/server.log" >&2; return 1
+}
+trap drop_server EXIT
+"""
+
+
+def to_bash(flow: Flow, servers: Registry | None = None) -> str:
+    servers = servers or Registry()
     declared_members = flow.branch_nodes()
     fns = ["# --- node functions "
            "----------------------------------------------------"]
@@ -153,7 +198,7 @@ def to_bash(flow: Flow) -> str:
 
     for n in flow.nodes.values():
         if n.kind not in ("fork", "join"):
-            fns.append(_node_fn(n, flow))
+            fns.append(_node_fn(n, flow, servers))
 
     for level in flow.levels():
         for nid in level:
@@ -179,4 +224,6 @@ RUN_DIR="${{QFLOW_RUN_DIR:-$(pwd)/qflow-run-$(date +%Y%m%d-%H%M%S)}}"
 mkdir -p "$RUN_DIR/logs" "$RUN_DIR/artifacts"
 flow_failed() {{ echo "=== flow FAILED at $1 — see $RUN_DIR/logs/$1.log ===" >&2; exit 1; }}
 """
+    if any(n.kind == "agent" and served(n.model) for n in flow.nodes.values()):
+        header += _SERVER_FN
     return header + "\n" + "\n\n".join(fns) + "\n\n" + "\n".join(body) + "\n"

@@ -215,6 +215,29 @@ sandbox:
 - Daemon keeps a VRAM ledger: running nodes reserve footprints so two flows
   (or a schedule colliding with a manual run) can't oversubscribe.
 
+## Model servers besides ollama
+
+- `model: <runtime>/<name>`, runtime = ollama (default), basalt, llama.cpp,
+  vllm, sglang, server. Other prefixes are opencode's own providers and pass
+  through untouched.
+- Such a server holds one model from start to end and usually fills the GPUs,
+  so a run has one **lane**: it unloads ollama, starts the server, keeps it
+  while a later step wants it, and stops it. Parallel branches that want
+  different servers take turns. A server the run didn't start is never stopped;
+  if one is in the way, the step fails and says so.
+- A daemon that dies leaves `runs_dir/started-server.json`; the next one stops
+  what it names, after checking pid and birth time.
+- opencode learns about the server through `OPENCODE_CONFIG_CONTENT` in the
+  node's environment. The user's opencode.json is never written.
+
+## Energy
+
+- Only GPU power can be read without root (CPU counters are root-only), so
+  that is what is measured and stored: `runs.gpu_wh`, `runs.gpu_w_max`, and
+  `gpu_wh` per node. Parallel steps share a reading, agents first.
+- Money and the rest of the PC (`rest_w`) are worked out when shown, so a new
+  price applies to old runs too. Settings: `<data_dir>/energy.json`.
+
 ## Triggers, queue & notifications
 
 **One daemon owns launches.** `qflow serve` runs the trigger engine, the run
@@ -338,7 +361,8 @@ GET /api/triggers           POST /api/triggers/fire {flow, idx}
 POST /api/hooks/<flow>/<name>?key=…             # webhook trigger entry
 GET /api/cron/preview?expr=… GET /api/schedules # back-compat cron view
 GET/PUT /api/secrets        # names only / write-once values
-GET /api/models             POST /api/models/pull
+GET /api/models             POST /api/models/pull   # ollama's and the servers'
+GET /api/energy?days=30     PUT /api/energy {price_kwh, currency, rest_w}
 GET /api/vram               # detected total, free now, ledger reservations
 GET /api/agent              # machine-readable manifest (QuantSieve pattern)
 ```

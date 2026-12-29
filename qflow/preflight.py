@@ -18,6 +18,7 @@ import httpx
 
 from .config import Config
 from .engine import vram
+from .servers import Registry, ServerError
 from .spec import Flow, find_flow
 
 # (item, status, detail) — status: ok | miss | info
@@ -73,6 +74,22 @@ def _ollama_tags(url: str) -> set[str] | None:
         return None
 
 
+def _server_row(reg: Registry, model: str) -> tuple[str, str]:
+    try:
+        s = reg.find(model)
+    except ServerError as e:
+        return "miss", str(e)
+    state = s.state(reg.look(s))
+    if state in ("ready", "loading"):
+        return "ok", f"running at {s.base}"
+    if state == "other":
+        return "miss", f"another model is being served at {s.base}"
+    if not s.start:
+        return "miss", f"not running at {s.base}, and no 'start' command for it"
+    tool = s.start.split()[0]
+    return _tool_status(tool), f"started when needed: {s.start}"
+
+
 def _secret_names(path: Path) -> set[str]:
     try:
         return set(tomllib.loads(path.read_text()))
@@ -107,7 +124,8 @@ def report(flow: Flow, cfg: Config, flows_dir: Path) -> list[Row]:
     # ---- runtimes required by node kinds ------------------------------
     if agent_nodes:
         rows.append(("opencode", _tool_status("opencode"), "agent nodes"))
-        rows.append(("ollama", _tool_status("ollama"), "agent nodes / model registry"))
+        if not all(vram.served(n.model) for n in agent_nodes):
+            rows.append(("ollama", _tool_status("ollama"), "agent nodes / model registry"))
 
     # ---- tools named in script + command bodies ------------------------
     tools: dict[str, set[str]] = {}
@@ -132,7 +150,11 @@ def report(flow: Flow, cfg: Config, flows_dir: Path) -> list[Row]:
     # ---- agent models + personas ----------------------------------------
     if agent_nodes:
         tags = _ollama_tags(cfg.ollama_url)
+        reg = Registry(cfg.conf_dir / "config.toml", cfg.servers_from)
         for m in sorted({n.model for n in agent_nodes if n.model}):
+            if vram.served(m):
+                rows.append((f"model {m}", *_server_row(reg, m)))
+                continue
             local = m.removeprefix("ollama/")   # opencode "provider/model" — ollama tags drop the prefix
             if local == m and "/" in m:
                 rows.append((f"model {m}", "info", "external provider — not an ollama model"))

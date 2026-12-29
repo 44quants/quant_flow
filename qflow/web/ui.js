@@ -24,6 +24,23 @@ export const fmtDur = ms => {
 };
 export const fmtSize = b => b >= 2 ** 20 ? `${(b / 2 ** 20).toFixed(1)} MiB` : b >= 1024 ? `${(b / 1024).toFixed(1)} KiB` : `${b} B`;
 
+// ---------------------------------------------------------------- energy
+export const fmtWh = wh => wh >= 1000 ? `${(wh / 1000).toFixed(2)} kWh` : wh >= 10 ? `${Math.round(wh)} Wh`
+  : wh >= 0.1 ? `${wh.toFixed(1)} Wh` : '<0.1 Wh';
+export const fmtCost = (cost, conf) => cost == null ? ''
+  : `${cost > 0 && cost < 0.01 ? '<0.01' : cost.toFixed(2)} ${conf?.currency || ''}`.trim();
+// what the number is made of, for tooltips
+export const energyTip = e => `graphics cards ${fmtWh(e.gpu_wh)}`
+  + (e.rest_wh > 0 ? ` + rest of the PC ${fmtWh(e.rest_wh)}` : '');
+
+// ---------------------------------------------------------------- models
+// What a step's `model` says: runtime/name. The same list as in servers.py.
+const RUNTIMES = ['ollama', 'basalt', 'llama.cpp', 'vllm', 'sglang', 'server'];
+export function splitModel(model) {
+  const i = (model || '').indexOf('/'), head = (model || '').slice(0, i);
+  return i > 0 && RUNTIMES.includes(head) ? [head, model.slice(i + 1)] : ['', model || ''];
+}
+
 // ---------------------------------------------------------------- toast
 export function toast(msg, kind = '') {
   let box = document.getElementById('toasts');

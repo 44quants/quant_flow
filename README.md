@@ -148,6 +148,46 @@ triggers and notify channels.
   `desktop`, `webhook`, `smtp`, `command`. `kind: notify` nodes ping
   mid-flow.
 
+## Models beyond ollama
+
+An agent step runs on ollama unless you choose otherwise. Under **runs on** in
+the editor you can pick Basalt, llama.cpp, vLLM or SGLang; in YAML that is
+`model: basalt/<name>` instead of `model: ollama/<name>`.
+
+- A model server that is already up is used as it is, and left running.
+- To let QuantFlow start one, describe it in `~/.config/quantflow/config.toml`:
+
+  ```toml
+  [[servers]]
+  name   = "deepseek-v4.1-flash:1.75bit"
+  engine = "basalt"                          # basalt | llama.cpp | vllm | sglang
+  url    = "http://127.0.0.1:8080"
+  start  = "deepseek-fast-basalt start"      # may return or stay in front
+  stop   = "deepseek-fast-basalt stop"       # optional
+  ```
+
+  The step unloads ollama's models, starts the server, waits until it answers
+  and stops it once no later step needs it. Its output is in the step's log.
+- Entries in QuantSieve's config (`~/.config/quantsieve/config.toml`) are the
+  same format and are used too. `servers_from = ""` in `config.toml` turns
+  that off, another path reads another file.
+- `qflow models` lists everything you can choose, with its state.
+
+## What a run costs
+
+While a run goes on, the daemon reads the graphics cards' power draw and adds
+it up. **Runs** shows watt-hours per run and for the last 30 days; the run view
+shows them live, and per step. Set a price there, or in a shell:
+
+```bash
+qflow energy --price 1.15 --currency zł --rest 120
+qflow energy                            # totals per flow, last 30 days
+```
+
+Only the graphics cards can be measured. `--rest` adds a fixed number of watts
+for the rest of the PC while a run goes on; a socket meter tells you how many.
+Runs from before this was added show `—`.
+
 ## Keyboard
 
 `Ctrl K` jumps anywhere and runs any flow. `?` lists the rest: `g f` /
@@ -165,11 +205,12 @@ edits, `Esc` goes back to the canvas, `Ctrl D` duplicates, `Del` removes,
 | triggers don't fire | is the daemon up? `systemctl --user status qflow` / `journalctl --user -u qflow` |
 | "address already in use" | a daemon is already running — `qflow` CLI talks to it; kill it or pick `--port` |
 | agent nodes fail / VRAM | `qflow doctor`; something else may hold the GPU (`ollama ps`) |
+| "clock cap failed" or similar from a model server | its start command wants a password; run it once in a terminal |
 | secrets | `~/.config/quantflow/secrets.toml` — flat `NAME = "value"` lines, chmod 600 (`deploy/secrets.toml.example`) |
 
 CLI mirror: `qflow list|validate|run|runs|show|logs|stop|cancel|prune|
 token|triggers|schedules|models|pull|export|new|templates|edit|install|rm|
-service|doctor`, and for building `tree|steps|add|set|move|drop|copy|wire|
+service|doctor|energy`, and for building `tree|steps|add|set|move|drop|copy|wire|
 unwire|when|notify`. `Ctrl C` on a foreground `qflow run` is the kill-switch:
 the node's process tree dies and the run is recorded as aborted.
 Old runs pile up; `qflow prune --days 30` shows what would go, `--yes`

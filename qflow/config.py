@@ -36,10 +36,12 @@ class Config:
     ollama_url: str = "http://127.0.0.1:11434"
     port: int = 8400
     vram_overhead: float = 1.15
+    # whose [[servers]] to use besides our own; None = nobody's
+    servers_from: Path | None = None
 
 
 def load() -> Config:
-    cfg = Config()
+    cfg = Config(servers_from=CONF_DIR.parent / "quantsieve" / "config.toml")
     f = CONF_DIR / "config.toml"
     try:
         raw = tomllib.loads(f.read_text())
@@ -57,9 +59,12 @@ def load() -> Config:
         print(f"qflow: bad number in {f}: {e}", file=sys.stderr)
     cfg.ollama_url = str(raw.get("ollama_url", cfg.ollama_url)).rstrip("/")
     for key, attr in (("flows_dir", "flows_dir"), ("db_path", "db_path"),
-                      ("runs_dir", "runs_dir"), ("data_dir", "home")):
+                      ("runs_dir", "runs_dir"), ("data_dir", "home"),
+                      ("servers_from", "servers_from")):
         if raw.get(key):
             setattr(cfg, attr, Path(str(raw[key])).expanduser())
+    if raw.get("servers_from") in ("", False):
+        cfg.servers_from = None
     return cfg
 
 

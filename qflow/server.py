@@ -22,6 +22,7 @@ import re
 import secrets
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +34,14 @@ from fastapi.responses import (
 from pydantic import BaseModel
 
 from .webui import WEB, Assets, page
-from . import __version__, advice, edit, spec
+from . import __version__, advice, edit, energy, spec
 from .config import Config, ensure_token, write_private
 from .db import DB
-from .engine.executor import RunHandle, run_flow, spec_snapshot
+from .engine.executor import STARTED, RunHandle, run_flow, spec_snapshot
 from .engine import inputs, notify, triggers as trigmod, vram
 from . import sysmon
 from .engine.sandbox import available as sandbox_available
+from .servers import Registry, sweep
 
 
 MAX_PENDING = 64  # queued-run backstop — a runaway trigger can't fill memory
@@ -79,6 +81,12 @@ class LoginBody(BaseModel):
 class SecretBody(BaseModel):
     name: str
     value: str
+
+
+class EnergyBody(BaseModel):
+    price_kwh: float | None = None
+    currency: str | None = None
+    rest_w: float | None = None
 
 
 class FireBody(BaseModel):
@@ -136,8 +144,8 @@ class RunQueue:
     of stacking another run.
     """
 
-    def __init__(self, cfg: Config, db: DB, bus: Bus):
-        self.cfg, self.db, self.bus = cfg, db, bus
+    def __init__(self, cfg: Config, db: DB, bus: Bus, servers: Registry | None = None):
+        self.cfg, self.db, self.bus, self.servers = cfg, db, bus, servers
         self.on_event = lambda ev: None   # wired to the trigger engine later
         self._q: queue.Queue[str] = queue.Queue()
         self._pending: dict[str, tuple[spec.Flow, dict, dict]] = {}
@@ -254,7 +262,7 @@ class RunQueue:
                                ollama_url=self.cfg.ollama_url,
                                overhead=self.cfg.vram_overhead,
                                run_id=run_id, trigger=trigger, payload=payload,
-                               enqueued=True, step=step)
+                               enqueued=True, step=step, servers=self.servers)
                 if not step:
                     notify.run_done(flow, res, self.cfg.conf_dir, emit)
             except Exception as e:  # noqa: BLE001
@@ -362,7 +370,9 @@ def create_app(cfg: Config) -> FastAPI:
     db = DB(cfg.db_path)
     bus = Bus()
     app.state.bus = bus
-    q = RunQueue(cfg, db, bus)
+    registry = Registry(cfg.conf_dir / "config.toml", cfg.servers_from,
+                        secrets=lambda: notify.load_secrets(cfg.conf_dir))
+    q = RunQueue(cfg, db, bus, registry)
     engine = trigmod.TriggerEngine(cfg.flows_dir, q.enqueue, bus.publish,
                                    cfg.conf_dir, cfg.runs_dir)
     q.on_event = engine.on_event
@@ -459,6 +469,8 @@ def create_app(cfg: Config) -> FastAPI:
         if swept:
             bus.publish({"type": "warn", "node": "",
                          "msg": f"{swept} in-flight run(s) marked aborted — daemon restarted"})
+        # a model server left over from them would keep the GPUs for itself
+        await asyncio.to_thread(sweep, cfg.runs_dir / STARTED)
         q.restore()
         engine.start()
 
@@ -468,6 +480,10 @@ def create_app(cfg: Config) -> FastAPI:
         # (and their bwrap/opencode children) as zombies burning GPU
         for handle in list(q.handles.values()):
             handle.request_stop()
+        # a run that started a model server stops it on its way out
+        end = time.monotonic() + 80
+        while q.handles and (cfg.runs_dir / STARTED).exists() and time.monotonic() < end:
+            time.sleep(0.2)
 
     # ------------------------------------------------------------ flows
 
@@ -659,17 +675,49 @@ def create_app(cfg: Config) -> FastAPI:
         cur = (b[0], b[1]) if len(b) == 2 and b[0] and b[1] else None
         rows = db.list_runs(limit + 1, cur, sort, dir)
         pos = {p["run_id"]: p["position"] for p in q.pending()}
+        conf = energy.settings(cfg.home)
         for r in rows:
             if r["id"] in pos:
                 r["queue_pos"] = pos[r["id"]]
+            r["energy"] = _bill(r, conf)
         return {"runs": rows[:limit], "has_more": len(rows) > limit,
-                "active": q.active(), "queue": q.pending()}
+                "active": q.active(), "queue": q.pending(), "energy": conf}
+
+    def _bill(run: dict, conf: dict) -> dict | None:
+        """What a run used so far, or in the end."""
+        h = q.handles.get(run["id"])
+        live = h.meter if h else None
+        return energy.bill(live.wh if live else run["gpu_wh"],
+                           _seconds(run["started_at"] or run["created_at"], run["finished_at"]), conf)
+
+    # ------------------------------------------------------------ energy
+
+    @app.get("/api/energy")
+    def energy_totals(days: int = 30) -> dict:
+        """Measured runs of the last `days`, added up; per flow, biggest first."""
+        conf = energy.settings(cfg.home)
+        since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 36500)))).isoformat()
+        flows = [{"flow_id": r["flow_id"], "flow_name": r["flow_name"], "runs": r["runs"],
+                  **energy.bill(r["gpu_wh"], r["seconds"], conf)} for r in db.energy_by_flow(since)]
+        costs = [f["cost"] for f in flows if f["cost"] is not None]
+        return {"days": days, "settings": conf, "flows": flows,
+                "runs": sum(f["runs"] for f in flows), "wh": sum(f["wh"] for f in flows),
+                "cost": sum(costs) if costs else None}
+
+    @app.put("/api/energy")
+    def energy_set(body: EnergyBody):
+        conf, bad = energy.clean(body.model_dump(exclude_unset=True), energy.settings(cfg.home))
+        if bad:
+            return JSONResponse({"error": bad}, 422)
+        energy.save(cfg.home, conf)
+        return {"ok": True, "settings": conf}
 
     @app.get("/api/runs/{run_id}")
     def run_detail(run_id: str):
         run = db.get_run(run_id)
         if not run:
             return JSONResponse({"error": "run not found"}, 404)
+        run["energy"] = _bill(run, energy.settings(cfg.home))
         out = {"run": run, "nodes": db.run_nodes(run_id),
                "active": run_id in q.handles,
                "queued": any(p["run_id"] == run_id for p in q.pending())}
@@ -759,19 +807,25 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/models")
     def models() -> dict:
+        """What an agent can run on: ollama's models, then the model servers.
+        `ref` is what goes into a step's `model`."""
+        notes = []
         try:
             r = httpx.get(f"{cfg.ollama_url}/api/tags", timeout=10)
             r.raise_for_status()
             ms = r.json().get("models", [])
         except Exception as e:
-            return JSONResponse({"error": f"ollama unreachable: {e}"}, 502)
-        return {"models": [
-            {"name": m["name"], "size_gb": round(m["size"] / 1024**3, 1),
+            ms = []
+            notes.append(f"ollama unreachable: {e}")
+        served = registry.rows()
+        return {"notes": notes + registry.problems, "models": [
+            {"name": m["name"], "ref": f"ollama/{m['name']}", "runtime": "ollama",
+             "state": "ready", "size_gb": round(m["size"] / 1024**3, 1),
              "footprint_gb": round(m["size"] / 1024**3 * cfg.vram_overhead, 1),
              "family": (m.get("details") or {}).get("family", ""),
              "parameter_size": (m.get("details") or {}).get("parameter_size", ""),
              "quant": (m.get("details") or {}).get("quantization_level", "")}
-            for m in ms]}
+            for m in ms] + served}
 
     pulls: dict[str, dict] = {}
     _pull_lock = threading.Lock()
@@ -870,7 +924,13 @@ def create_app(cfg: Config) -> FastAPI:
 
     @app.get("/api/sys")
     def sys_state():
-        return sysmon.sample(cfg.ollama_url)
+        """Machine + models in memory; `runs`: what the running ones used so far."""
+        conf = energy.settings(cfg.home)
+        live = {}
+        for rid, h in list(q.handles.items()):
+            if h.meter and (run := db.get_run(rid)):
+                live[rid] = {"watts": h.meter.watts, "energy": _bill(run, conf)}
+        return sysmon.sample(cfg.ollama_url, registry) | {"runs": live, "energy": conf}
 
     @app.get("/api/vram")
     def vram_state() -> dict:
@@ -989,7 +1049,9 @@ def create_app(cfg: Config) -> FastAPI:
                 "GET /api/triggers — every flow trigger + next/last fire · POST /api/triggers/fire {flow, idx}",
                 "POST /api/hooks/<flow>/<name>?key=<hook_key> — webhook trigger entry point",
                 "GET /api/cron/preview?expr=… — next fire times",
-                "GET /api/models · POST /api/models/pull {name} · GET /api/vram",
+                "GET /api/models — ollama's and those of model servers (Basalt, llama.cpp, …); `ref` goes into a node's model · POST /api/models/pull {name} · GET /api/vram",
+                "GET /api/sys — GPUs, CPU, `loaded` = models in memory with their live tok/s, `runs` = energy of running ones",
+                "GET /api/energy?days=30 — Wh and cost per flow · PUT /api/energy {price_kwh, currency, rest_w}; every run carries `energy`",
                 "GET /api/secrets — names only · PUT /api/secrets {name, value} — write-once",
                 "GET /api/schedules — cron triggers + next_fire",
             ],
@@ -1000,6 +1062,7 @@ def create_app(cfg: Config) -> FastAPI:
                 "workspace: $QFLOW_RUN_DIR, $QFLOW_ARTIFACTS, QFLOW_NODE_ID, QFLOW_TRIGGER_* env",
                 "sandbox default: ro fs (workdir+run dir rw), net none (agents: full), clean env, credential hide-list masked",
                 "sandbox.env resolves from secrets.toml ONLY — no daemon-env fallback",
+                "agent model: ollama/<tag> | basalt/<name> | llama.cpp/<name> … — servers come from [[servers]] in config.toml, start when a step needs them and stop after",
                 "VRAM: flow vram_gb vs nvidia-smi total; forks need Σbranch peaks <= budget",
                 "on_fail: stop aborts run; continue absorbs; kill-switch POST /api/runs/<id>/stop",
                 "runs are FIFO-queued — POST run returns immediately with position; cancel pending via /cancel",
@@ -1017,6 +1080,11 @@ def create_app(cfg: Config) -> FastAPI:
         app.mount("/static", Assets(), name="static")
 
     return app
+
+
+def _seconds(start: str, end: str | None) -> float:
+    t1 = datetime.fromisoformat(end) if end else datetime.now(timezone.utc)
+    return (t1 - datetime.fromisoformat(start)).total_seconds()
 
 
 def claim(db_path: Path):

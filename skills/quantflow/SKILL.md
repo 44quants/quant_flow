@@ -62,7 +62,8 @@ nodes:
   - id: summarize
     kind: agent
     agent: myagent                # .opencode/agents/myagent.md in workdir
-    model: ollama/qwen3.8-256k:27b   # provider prefix REQUIRED; "" = agent default
+    model: ollama/qwen3.8-256k:27b   # prefix REQUIRED; "" = agent default. Also
+                                  # basalt/<name>, llama.cpp/<name>…: see `qflow models`
     workdir: /home/user/project
     prompt: "Read data.txt from the run dir and summarize it."
     timeout_min: 30               # 0/omitted = no cap; watchdog kills at deadline
@@ -181,6 +182,19 @@ real content into `write`/`edit` tool arguments — they emit placeholders
 
 Working example: `defcon-proofread`/`defcon-proofcheck` in defcon-fomo
 (`defcon/.opencode/agents/proofread.md` + `scripts/proofguard.js`).
+
+## Steps on Basalt, llama.cpp and other servers
+
+`model: basalt/<name>` with a name from `qflow models`. "running" is used as it
+is; "on demand" is started for the step (minutes for a big model) and stopped
+when no later step needs it. So:
+
+- put steps that share such a model next to each other: every switch between it
+  and ollama loads a model again.
+- parallel branches on different servers take turns; it won't be faster.
+- loading time doesn't count towards `timeout_min`.
+- another model on the same address, started by someone else, fails the step.
+  It is never stopped for you.
 
 ## Verify a flow actually works
 

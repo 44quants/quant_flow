@@ -23,7 +23,8 @@
     qflow cancel <run_id>         drop a queued (pending) run (daemon must be up)
     qflow schedules               flows with a cron + next fire
     qflow triggers                every flow trigger (cron/file/flow/webhook)
-    qflow models                  models on the ollama host
+    qflow models                  what agents can run on: ollama, Basalt, llama.cpp…
+    qflow energy                  what the runs cost, per flow (--price 0.30)
     qflow pull <model>            pull a model via ollama
     qflow export <id|file>        compile a flow to standalone bash
     qflow token                   print the daemon auth token + login URL
@@ -48,12 +49,13 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from . import __version__, advice, spec
+from . import __version__, advice, energy, spec
 from .config import CONF_DIR, ensure_token, load, rotate_token
 from . import preflight
 from .db import DB
 from .engine.executor import RunHandle, run_flow
 from .engine.notify import load_secrets
+from .servers import Registry, ServerError
 
 app = typer.Typer(help="QuantFlow · Local Agent Orchestration.", no_args_is_help=True)
 console = Console()
@@ -76,6 +78,21 @@ def _main(_: bool = typer.Option(False, "--version", callback=_version,
 
 def _db() -> DB:
     return DB(load().db_path)
+
+
+def _servers(cfg) -> Registry:
+    return Registry(CONF_DIR / "config.toml", cfg.servers_from,
+                    secrets=lambda: load_secrets(CONF_DIR))
+
+
+def _used(run: dict, conf: dict) -> str:
+    """'142 Wh · 0.17 zł', or — for a run nobody measured."""
+    a = run.get("started_at") or run["created_at"]
+    b = run.get("finished_at") or datetime.now(timezone.utc).isoformat()
+    s = (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
+    e = energy.bill(run.get("gpu_wh"), s, conf)
+    return " · ".join(filter(None, (energy.fmt_wh(e["wh"]), energy.fmt_cost(e["cost"], conf)))) \
+        if e else "—"
 
 
 def _flows_dir() -> Path:
@@ -210,7 +227,10 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
     cfg = load()
     res = run_flow(flow, _db(), cfg.runs_dir, CONF_DIR, emit=emit, handle=handle,
                    ollama_url=cfg.ollama_url, overhead=cfg.vram_overhead,
-                   step=step or None)
+                   step=step or None, servers=_servers(cfg))
+    done = _db().get_run(res["run_id"]) or {}
+    if done.get("gpu_wh") is not None:
+        console.print(f"  [dim]used {_used(done, energy.settings(cfg.home))}[/]")
     if step:
         root = Path(res["run_dir"]) / "artifacts" / step
         for f in sorted(p for p in root.rglob("*") if p.is_file())[:20]:
@@ -225,11 +245,11 @@ def run(ref: str = typer.Argument(..., help="flow id from the store, or a path t
 @app.command("runs")
 def list_runs(limit: int = typer.Option(20, help="max rows")):
     """Recent run history."""
-    rows = _db().list_runs(limit)
+    rows, conf = _db().list_runs(limit), energy.settings(load().home)
     if not rows:
         console.print("[dim]no runs yet[/]")
         return
-    t = Table("run", "flow", "status", "trigger", "started", "took", box=None)
+    t = Table("run", "flow", "status", "trigger", "started", "took", "energy", box=None)
     for r in rows:
         if r.get("trigger") == "step":
             r["trigger"] = f"only {json.loads(r.get('trigger_payload') or '{}').get('step', '?')}"
@@ -237,7 +257,8 @@ def list_runs(limit: int = typer.Option(20, help="max rows")):
                   f"[{_status_color(r['status'])}]{r['status']}[/]",
                   r.get("trigger") or "manual",
                   _local(r["created_at"]),
-                  _dur(r.get("started_at") or r["created_at"], r.get("finished_at")))
+                  _dur(r.get("started_at") or r["created_at"], r.get("finished_at")),
+                  _used(r, conf))
     console.print(t)
 
 
@@ -274,19 +295,22 @@ def show(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"))
     sc = _status_color(run["status"])
     console.print(f"run [bold]{run['id']}[/] · {run['flow_id']} · [{sc}]{run['status']}[/]"
                   f" · {_local(run['created_at'])} → {_local(run.get('finished_at'))}"
-                  f" · {_dur(run.get('started_at') or run['created_at'], run.get('finished_at'))}")
+                  f" · {_dur(run.get('started_at') or run['created_at'], run.get('finished_at'))}"
+                  f" · {_used(run, energy.settings(load().home))}")
     if run.get("error"):
         err_console.print(f"  [red]{escape(run['error'])}[/]")
     nodes = db.run_nodes(run["id"])
     if not nodes:
         console.print("[dim]no node results recorded[/]")
         return
-    t = Table("node", "status", "duration", "exit", box=None)
+    t = Table("node", "status", "duration", "exit", "GPU energy", box=None)
     for n in nodes:
         st = n["status"]
         t.add_row(n["node_id"], f"[{_status_color(st)}]{st}[/]",
                   _dur(n.get("started_at"), n.get("finished_at")),
-                  "—" if n.get("exit_code") is None else str(n["exit_code"]))
+                  "—" if n.get("exit_code") is None else str(n["exit_code"]),
+                  "—" if (wh := json.loads(n.get("detail_json") or "{}").get("gpu_wh")) is None
+                  else energy.fmt_wh(wh))
     console.print(t)
 
 
@@ -388,7 +412,11 @@ def export(ref: str = typer.Argument(..., help="flow id or yaml path"),
         for e in r.errors:
             err_console.print(f"[red]error[/] {e}")
         raise typer.Exit(1)
-    code = to_bash(r.flow)
+    try:
+        code = to_bash(r.flow, _servers(load()))
+    except ServerError as e:
+        err_console.print(f"[red]error[/] {escape(str(e))}")
+        raise typer.Exit(1)
     if out:
         out.write_text(code)
         out.chmod(0o755)
@@ -499,23 +527,74 @@ def triggers():
 
 @app.command("models")
 def list_models():
-    """Models on the ollama host (same data as the UI's quants strip)."""
+    """What agents can run on: `model: <this>` in a step."""
     import httpx
     cfg = load()
+    t = Table(box=None)
+    t.add_column("model", no_wrap=True, min_width=30, overflow="fold")   # there to be copied
+    for c in ("size", "in VRAM", "params", "quant", "state"):
+        t.add_column(c)
     try:
         r = httpx.get(f"{cfg.ollama_url}/api/tags", timeout=10)
         r.raise_for_status()
+        ms = r.json().get("models", [])
     except Exception as e:
         err_console.print(f"[red]ollama unreachable[/] — {e}")
-        raise typer.Exit(1)
-    t = Table("model", "size", "footprint", "family", "params", "quant", box=None)
-    for m in r.json().get("models", []):
+        ms = None
+    for m in ms or []:
         gb = m["size"] / 1024**3
         det = m.get("details") or {}
-        t.add_row(m["name"], f"{gb:.1f} GiB", f"~{gb * cfg.vram_overhead:.1f} GiB",
-                  det.get("family", ""), det.get("parameter_size", ""),
-                  det.get("quantization_level", ""))
+        t.add_row(f"ollama/{m['name']}", f"{gb:.1f} GiB", f"~{gb * cfg.vram_overhead:.1f} GiB",
+                  det.get("parameter_size", ""), det.get("quantization_level", ""), "")
+    reg = _servers(cfg)
+    says = {"ready": "[green]running[/]", "loading": "[cyan]loading[/]",
+            "other": "[dim]address in use[/]"}
+    rows = reg.rows()
+    for s in rows:
+        t.add_row(s["ref"], f"{s['size_gb']:.0f} GB" if s["size_gb"] else "—", "—",
+                  s["parameter_size"], s["quant"],
+                  says.get(s["state"]) or ("[dim]on demand[/]" if s["can_start"]
+                                           else "[yellow]not running[/]"))
+    for p in reg.problems:
+        err_console.print(f"[yellow]warn[/] {escape(p)}")
     console.print(t)
+    if ms is None and not rows:
+        raise typer.Exit(1)
+
+
+@app.command("energy")
+def energy_report(
+        days: int = typer.Option(30, min=1, help="how far back"),
+        price: float = typer.Option(None, min=0, help="what a kWh costs you; 0 = don't show money"),
+        currency: str = typer.Option(None, help="shown after amounts, e.g. € or zł"),
+        rest: float = typer.Option(None, min=0, help="watts the rest of the PC draws while a run "
+                                   "goes on; only the graphics cards can be measured")):
+    """What the runs cost: measured GPU energy, per flow."""
+    cfg = load()
+    new = {k: v for k, v in (("price_kwh", price), ("currency", currency), ("rest_w", rest))
+           if v is not None}
+    conf, bad = energy.clean(new, energy.settings(cfg.home))
+    if bad:
+        err_console.print(f"[red]{bad}[/]")
+        raise typer.Exit(2)
+    if new:
+        energy.save(cfg.home, conf)
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    rows = [(r, energy.bill(r["gpu_wh"], r["seconds"], conf)) for r in _db().energy_by_flow(since)]
+    if not rows:
+        console.print(f"[dim]no measured runs in the last {days} days[/]")
+    else:
+        t = Table("flow", "runs", "energy", "per run", "cost", box=None)
+        for r, e in rows:
+            t.add_row(r["flow_id"], str(r["runs"]), energy.fmt_wh(e["wh"]),
+                      energy.fmt_wh(e["wh"] / r["runs"]), energy.fmt_cost(e["cost"], conf) or "—")
+        console.print(t)
+        wh, cost = (sum(e[k] or 0 for _, e in rows) for k in ("wh", "cost"))
+        console.print(f"last {days} days: [bold]{energy.fmt_wh(wh)}[/]"
+                      + (f" · [bold]{energy.fmt_cost(cost, conf)}[/]" if conf["price_kwh"] else ""))
+    what = "graphics cards" + (f" + {conf['rest_w']:g} W for the rest of the PC" if conf["rest_w"] else " only")
+    console.print(f"[dim]{what} · " + (f"{conf['price_kwh']:g} {conf['currency']}/kWh" if conf["price_kwh"]
+                  else "set a price with --price 0.30 --currency €") + "[/]")
 
 
 @app.command()

@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from ..servers import split
 from ..spec import Flow
 
 DEFAULT_OVERHEAD = 1.15
@@ -90,7 +91,7 @@ def validate_flow(flow: Flow, sizes: dict[str, float],
 
     def fp(node_id: str) -> float:
         n = flow.nodes[node_id]
-        if n.kind != "agent" or not n.model:
+        if n.kind != "agent" or not n.model or served(n.model):
             return 0.0
         v = node_footprint_gb(n.model, sizes, overhead)
         if v is None:
@@ -108,6 +109,11 @@ def validate_flow(flow: Flow, sizes: dict[str, float],
         if n.kind != "fork":
             continue
         chains = flow.resolve_branches(n)
+        used = {flow.nodes[b].model for c in chains for b in c
+                if flow.nodes[b].kind == "agent" and flow.nodes[b].model}
+        if n.parallel and len(used) > 1 and any(map(served, used)):
+            warnings.append(f"fork '{n.id}': {', '.join(sorted(used))} can't share the GPUs — "
+                            "its agents take turns instead of running at the same time")
         per_branch = [max((fp(b) for b in chain), default=0.0) for chain in chains]
         need = sum(per_branch) if n.parallel else max(per_branch, default=0.0)
         if need > budget:
@@ -116,6 +122,12 @@ def validate_flow(flow: Flow, sizes: dict[str, float],
                 f"(peaks: {', '.join(f'{p:.1f}' for p in per_branch)}) — "
                 f"exceeds budget {budget:.1f} GB")
     return errors, warnings
+
+
+def served(model: str) -> bool:
+    """On a server that manages its own memory (Basalt, llama.cpp, …). Such a
+    step gets the GPUs to itself, so it never adds up with others."""
+    return split(model)[0] not in ("", "ollama")
 
 
 def fork_need_gb(flow: Flow, fork_id: str, sizes: dict[str, float],

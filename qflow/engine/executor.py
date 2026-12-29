@@ -18,6 +18,7 @@ on_vram=warn); runtime free-space check before every concurrent level.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -32,6 +33,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..db import DB
+from ..energy import Meter
+from ..servers import Lane, Registry, Server, ServerError
 from ..spec import Flow, Node
 from . import inputs, notify, sandbox, vram
 
@@ -50,6 +53,7 @@ class RunHandle:
         self._abort = threading.Event()
         self._procs: dict[str, subprocess.Popen] = {}
         self._lock = threading.Lock()
+        self.meter: Meter | None = None      # set once the run is going
 
     @property
     def aborted(self) -> bool:
@@ -88,15 +92,18 @@ class RunHandle:
 _PROMPT_VARS = re.compile(r"\$\{?(QFLOW_RUN_DIR|QFLOW_ARTIFACTS)\b\}?")
 
 
-def _node_cmd(node: Node, env: dict[str, str] | None = None) -> list[str]:
+def _node_cmd(node: Node, env: dict[str, str] | None = None,
+              server: Server | None = None) -> list[str]:
     if node.kind == "script":
         return ["bash", "-c", node.run]
     if node.kind == "agent":
         cmd = ["opencode", "run", "--auto"]
+        if server:      # a private opencode: a shared one wouldn't know this provider
+            cmd.insert(2, "--standalone")
         if node.agent:
             cmd += ["--agent", node.agent]
         if node.model:
-            cmd += ["--model", node.model]
+            cmd += ["--model", server.ref if server else node.model]
         prompt = node.prompt or "Run your full cycle according to your instructions."
         return cmd + [_PROMPT_VARS.sub(lambda m: (env or {}).get(m[1], m[0]), prompt)]
     return []  # fork/join markers — not executed
@@ -157,7 +164,7 @@ class _Ctx:
     def __init__(self, flow: Flow, db: DB, run_id: str, run_dir: Path,
                  conf_dir: Path, emit: Emit, handle: RunHandle,
                  sizes: dict[str, float], overhead: float,
-                 ollama_url: str):
+                 ollama_url: str, lane: Lane, meter: Meter):
         self.flow = flow
         self.db = db
         self.run_id = run_id
@@ -167,6 +174,7 @@ class _Ctx:
         self.sizes = sizes
         self.overhead = overhead
         self.ollama_url = ollama_url
+        self.lane, self.meter = lane, meter
         self.state: dict[str, Any] = {
             "run_id": run_id, "flow_id": flow.id, "status": "running",
             "nodes": {}, "started": time.time(),
@@ -232,16 +240,29 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     env = _node_env(node, ctx, ctx.secrets)
     cmd = _node_cmd(node, env)
     cwd = node.workdir or str(ctx.run_dir)
-    argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
+    sandboxed = not node.sandbox.get("open") and sandbox.available()
 
-    t0, code, timed_out = time.time(), -1, False
+    t0, code, timed_out, why = time.time(), -1, False, ""
     proc: subprocess.Popen | None = None
     try:
-        with open(log_path, "w") as log:
+        # inner ones end first: the lane may still have something to log
+        with (ctx.meter.step(nid, node.kind == "agent"), open(log_path, "w") as log,
+              contextlib.ExitStack() as held):
             # the node's own command, not the bwrap plumbing around it
             log.write(f"$ {' '.join(shlex.quote(c) for c in cmd)}\n")
             log.write(f"# cwd={cwd} timeout={f'{node.timeout_min:g}m' if node.timeout_min else 'none'} sandboxed={sandboxed}\n\n")
             log.flush()
+
+            def say(msg: str) -> None:
+                log.write(f"» {msg}\n")
+                log.flush()
+                ctx.emit({"type": "log", "node": nid, "line": f"» {msg}"})
+
+            if node.kind == "agent" and (got := held.enter_context(ctx.lane.use(node.model, say))):
+                server, extra = got
+                env |= extra
+                cmd = _node_cmd(node, env, server)
+            argv, env, sandboxed = sandbox.wrap(cmd, node, ctx.run_dir, env)
             proc = subprocess.Popen(
                 argv, cwd=cwd if not sandboxed else None, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -250,7 +271,8 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
             )
             ctx.handle.register(nid, proc)
             assert proc.stdout is not None
-            deadline = t0 + node.timeout_min * 60 if node.timeout_min else None
+            # the step's time; loading its model is not on the clock
+            deadline = time.time() + node.timeout_min * 60 if node.timeout_min else None
             if deadline is not None:
                 # kill the group at the deadline — covers silent procs too
                 # (the stdout loop below blocks, so a poll-only check can't)
@@ -282,6 +304,10 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
                 code = proc.returncode
             proc.stdout.close()
             ctx.handle.unregister(nid)
+    except ServerError as e:
+        why = str(e)
+        with open(log_path, "a") as log:
+            log.write(f"\nno model: {why}\n")
     except FileNotFoundError as e:
         code = 127
         with open(log_path, "a") as log:
@@ -303,6 +329,12 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
                               "sandboxed": sandboxed}
     if timed_out:
         detail["error"] = f"timeout after {node.timeout_min}m"
+    elif why and status == "failed":
+        detail["error"] = why
+        ctx.emit({"type": "warn", "node": nid, "msg": why})
+    if (wh := ctx.meter.step_wh(nid)) is not None:
+        detail["gpu_wh"] = round(wh, 4)
+        ctx.db.set_energy(run_id, ctx.meter.wh, ctx.meter.peak_w)
     ctx.mark(nid, status=status, exit_code=code, duration_s=round(dur, 1))
     ctx.db.node_status(run_id, nid, status, exit_code=code,
                        log_path=str(log_path), detail=detail)
@@ -445,6 +477,9 @@ def _run_fork(fork: Node, ctx: _Ctx) -> str:
     return status
 
 
+STARTED = "started-server.json"    # in runs_dir: a model server some run has up
+
+
 def spec_snapshot(flow: Flow) -> dict:
     return {
         "id": flow.id, "name": flow.name, "vram_gb": flow.vram_gb,
@@ -464,8 +499,11 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
              overhead: float = vram.DEFAULT_OVERHEAD,
              run_id: str | None = None,
              trigger: dict | None = None, payload: dict | None = None,
-             enqueued: bool = False, step: str | None = None) -> dict[str, Any]:
+             enqueued: bool = False, step: str | None = None,
+             servers: Registry | None = None) -> dict[str, Any]:
     """Execute a flow to completion. Returns a run summary dict.
+
+    `servers` are the model servers besides ollama that agents may name.
 
     `step` runs that one step and nothing else, with the files the steps
     before it left behind the last time they finished (see inputs.py).
@@ -496,8 +534,12 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
                    trigger_payload=json.dumps(payload or {}))
     sizes = vram.model_sizes(ollama_url) if any(
         n.kind == "agent" for n in flow.nodes.values()) else {}
+    lane = Lane(servers or Registry(),
+                [n.model for n in flow.nodes.values() if n.kind == "agent"], ollama_url,
+                run_dir / "logs", runs_dir / STARTED, lambda: handle.aborted)
+    meter = handle.meter = Meter().start()
     ctx = _Ctx(flow, db, run_id, run_dir, conf_dir, emit, handle, sizes,
-               overhead, ollama_url)
+               overhead, ollama_url, lane, meter)
     ctx.trigger = {"kind": trigger.get("kind", "manual"), **(payload or {})}
     if trigger.get("kind") != "manual":
         ctx.state["trigger"] = ctx.trigger
@@ -519,7 +561,15 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
     _status_json(run_dir, ctx.state)
     emit({"type": "run_start", "run_id": run_id, "flow": flow.id, "step": step})
 
+    def put_away() -> None:
+        lane.close(lambda msg: emit({"type": "log", "node": "", "line": f"» {msg}"}))
+        meter.stop()
+
     def finish(status: str, error: str | None = None) -> dict[str, Any]:
+        put_away()
+        if meter.wh is not None:
+            ctx.state["gpu_wh"] = round(meter.wh, 4)
+            db.set_energy(run_id, meter.wh, meter.peak_w)
         ctx.state["status"] = status
         if error:
             ctx.state["error"] = error
@@ -533,51 +583,57 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
                 "started": ctx.state.get("started"),
                 "finished": ctx.state.get("finished")}
 
-    if step:
-        ctx.state["inputs"], missing = inputs.lend(whole, step, db, runs_dir, run_dir)
-        ctx.state["missing"] = missing
-        for nid in missing:
-            emit({"type": "warn", "node": step,
-                  "msg": f"no files from '{nid}': it hasn't finished a run yet"})
-    try:
-        levels = flow.levels()
-    except ValueError as e:
-        return finish("failed", str(e))
+    def body() -> dict[str, Any]:
+        if step:
+            ctx.state["inputs"], missing = inputs.lend(whole, step, db, runs_dir, run_dir)
+            ctx.state["missing"] = missing
+            for nid in missing:
+                emit({"type": "warn", "node": step,
+                      "msg": f"no files from '{nid}': it hasn't finished a run yet"})
+        try:
+            levels = flow.levels()
+        except ValueError as e:
+            return finish("failed", str(e))
 
-    # design-time VRAM gate
-    vram_errors, vram_warns = vram.validate_flow(flow, sizes, overhead)
-    for w in vram_warns:
-        emit({"type": "warn", "node": "", "msg": w})
-    if vram_errors:
-        for e in vram_errors:
-            emit({"type": "warn", "node": "", "msg": e})
-        if flow.on_vram == "fail":
-            return finish("failed", "; ".join(vram_errors))
+        # design-time VRAM gate
+        vram_errors, vram_warns = vram.validate_flow(flow, sizes, overhead)
+        for w in vram_warns:
+            emit({"type": "warn", "node": "", "msg": w})
+        if vram_errors:
+            for e in vram_errors:
+                emit({"type": "warn", "node": "", "msg": e})
+            if flow.on_vram == "fail":
+                return finish("failed", "; ".join(vram_errors))
 
-    declared_members = flow.branch_nodes()
-    for level in levels:
+        declared_members = flow.branch_nodes()
+        for level in levels:
+            if handle.aborted:
+                break
+            nids = [n for n in level if n not in declared_members]
+            if not nids:
+                continue
+            # runtime free-space check when the level is actually concurrent
+            agent_fps = [vram.node_footprint_gb(flow.nodes[n].model, sizes, overhead) or 0.0
+                         for n in nids if flow.nodes[n].kind == "agent" and flow.nodes[n].model]
+            if len(nids) > 1 and agent_fps:
+                free = vram.free_gb(ollama_url)
+                need = sum(agent_fps)
+                if free is not None and need > free:
+                    msg = (f"level {nids} needs ~{need:.1f} GB but only {free:.1f} GB free")
+                    emit({"type": "warn", "node": "", "msg": msg})
+                    if flow.on_vram == "fail":
+                        return finish("failed", msg)
+            _run_level(nids, ctx)
+            if ctx.run_failed or handle.aborted:
+                break
+
+        if ctx.run_failed:
+            return finish("failed", "a node failed (on_fail=stop)")
         if handle.aborted:
-            break
-        nids = [n for n in level if n not in declared_members]
-        if not nids:
-            continue
-        # runtime free-space check when the level is actually concurrent
-        agent_fps = [vram.node_footprint_gb(flow.nodes[n].model, sizes, overhead) or 0.0
-                     for n in nids if flow.nodes[n].kind == "agent" and flow.nodes[n].model]
-        if len(nids) > 1 and agent_fps:
-            free = vram.free_gb(ollama_url)
-            need = sum(agent_fps)
-            if free is not None and need > free:
-                msg = (f"level {nids} needs ~{need:.1f} GB but only {free:.1f} GB free")
-                emit({"type": "warn", "node": "", "msg": msg})
-                if flow.on_vram == "fail":
-                    return finish("failed", msg)
-        _run_level(nids, ctx)
-        if ctx.run_failed or handle.aborted:
-            break
+            return finish("aborted", "stopped by kill-switch")
+        return finish("completed")
 
-    if ctx.run_failed:
-        return finish("failed", "a node failed (on_fail=stop)")
-    if handle.aborted:
-        return finish("aborted", "stopped by kill-switch")
-    return finish("completed")
+    try:
+        return body()
+    finally:
+        put_away()          # also when the engine itself broke

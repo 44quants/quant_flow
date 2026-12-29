@@ -2,8 +2,8 @@
 
 GPUs (nvidia-smi), CPU (/proc/stat), RAM (/proc/meminfo), network
 (/proc/net/dev), disk I/O (/proc/diskstats) — rate metrics need a previous
-sample, kept in module state. Ollama resident models via /api/ps.
-All Linux-native, no deps beyond httpx (already used).
+sample, kept in module state. Models in memory: see runtimes.py.
+All Linux-native.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-import httpx
+from .servers import Registry
 
 _prev: dict[str, Any] = {}
 
@@ -121,23 +121,12 @@ def _disk() -> dict:
         return {}
 
 
-def _ollama(url: str) -> list[dict]:
-    try:
-        r = httpx.get(f"{url}/api/ps", timeout=2.0)
-        return [{"name": m["name"],
-                 "vram_gb": round(m.get("size_vram", 0) / 2**30, 1),
-                 "processor": m.get("processor", "")}
-                for m in r.json().get("models", [])]
-    except Exception:
-        return []
-
-
 _lock = threading.Lock()
 _last: dict[str, Any] = {}
 TTL = 1.0
 
 
-def sample(ollama_url: str) -> dict:
+def sample(ollama_url: str, registry: Registry) -> dict:
     """Current reading. Rates are deltas against the previous sample, so
     concurrent callers share one instead of slicing each other's window."""
     global _last
@@ -150,7 +139,7 @@ def sample(ollama_url: str) -> dict:
             "mem": _mem(),
             "net": _net(),
             "disk": _disk(),
-            "ollama": _ollama(ollama_url),
+            "loaded": registry.loaded(ollama_url),
             "ts": time.time(),
         }
         return _last

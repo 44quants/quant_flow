@@ -69,7 +69,8 @@ uv run qflow stop <run_id>           # kill a RUNNING run via daemon
 uv run qflow cancel <run_id>         # drop a PENDING run from the queue
 uv run qflow token                   # daemon auth token + login URL
 uv run qflow triggers                # every trigger across flows + next fire
-uv run qflow schedules ; qflow models ; qflow pull <model>
+uv run qflow schedules ; qflow models ; qflow pull <model>   # models: ollama's and the servers'
+uv run qflow energy [--price 1.15 --currency zł --rest 120]  # Wh and money per flow, last 30 days
 uv run qflow export <id> -o f.sh     # standalone bash (parallel + bwrap inlined)
 uv run qflow serve                   # daemon: engine + triggers + queue + UI :8400
 
@@ -103,6 +104,7 @@ curl -H "$H" -X POST :8400/api/triggers/fire -d '{"flow":"<id>","idx":0}'
 curl -X POST ':8400/api/hooks/<flow>/<name>?key=<hook_key>' -d '{...}'  # no Bearer
 curl -H "$H" ':8400/api/cron/preview?expr=0%207%20*%20*%20*'
 curl -H "$H" :8400/api/models | :8400/api/vram | :8400/api/schedules
+curl -H "$H" :8400/api/energy?days=30     # totals per flow; PUT {price_kwh, currency, rest_w}
 curl -H "$H" :8400/api/secrets            # names only; PUT {name,value} write-once
 curl -N -H "$H" :8400/api/events          # SSE: node_*/log/run_done/queue/trigger_fire
 ```
@@ -156,6 +158,13 @@ Per-node exceptions under `sandbox:`: `net: full`, `write: [paths]`,
 sandbox — even `net: full` nodes can't read them. `env:` + `net: full`
 on one node = validator warning (exfiltration vector).
 
+Models: `model: <runtime>/<name>`; ollama is the default runtime, `basalt/`,
+`llama.cpp/`, `vllm/`, `sglang/`, `server/` are model servers (`servers.py`):
+`[[servers]]` in config.toml and in QuantSieve's (`servers_from`), or any that
+is up. `Lane` starts one when a step needs it and stops it after the last such
+step; it never stops one the run didn't start. Any other prefix is a provider
+of opencode's own.
+
 VRAM: flow `vram_gb` budget (omit = auto-detect via nvidia-smi; must be
 >0 if set); fork
 validation Σ branch peaks ≤ budget; runtime free-check before concurrent
@@ -195,7 +204,9 @@ cron view. Deployment for real machines: systemd user unit in
   `node --check qflow/web/*.js`. Backend changes: `uv run python
   tests/test_core.py`. Executor changes: `uv run python
   tests/test_parallel.py` (parallel-fork suite — timing, isolation,
-  kill-switch, VRAM gate, barrier, spec warnings).
+  kill-switch, VRAM gate, barrier, spec warnings). Model servers, speed,
+  energy: `uv run python tests/test_servers.py` (starts a pretend llama-server;
+  `ollama` and `opencode` must stay stand-ins there, it unloads models).
 - `qflow/web/apple-touch-icon.png` is GENERATED from `logo.svg` (Omarchy
   webapp icon auto-detect, served at `/static/`) — after changing the
   logo, regenerate: `rsvg-convert -w 512 -h 512 qflow/web/logo.svg |
@@ -210,8 +221,12 @@ cron view. Deployment for real machines: systemd user unit in
   bash export incl. agent argv, UI drag/connect/save via selenium,
   model pull (qwen3.5:4b pulled → ran as agent), `GET /api/sys` +
   run-view monitor, same-flow dedup (409 on concurrent launch).
-- `qflow/sysmon.py` samples nvidia-smi + /proc deltas + `ollama ps` →
+- `qflow/sysmon.py` samples nvidia-smi + /proc deltas + `runtimes.loaded` →
   `GET /api/sys`; the run view's bottom monitor strip polls it every 2s.
+  `runtimes.py` only looks: which model servers run (ollama, Basalt,
+  llama.cpp), what they hold, tok/s right now (two looks at `/slots`).
+- `energy.py`: only GPU power is measurable without root. The DB keeps
+  measured GPU Wh; price and `rest_w` are applied when shown.
 - SSE events emitted through the queue are tagged `run_id` (incl.
   node_start/node_end/log/warn) — run views filter on it; without it a
   pending run's view absorbs a different run's node events. Global bus
