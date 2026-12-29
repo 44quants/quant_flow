@@ -209,6 +209,10 @@ curl -H "$H" -X POST :8400/api/runs/<rid>/stop    # running → aborted
 curl -H "$H" -X POST :8400/api/runs/<rid>/cancel  # pending → cancelled
 ```
 
+What a flow costs to run: `qflow energy`, or `energy` on every run and
+`gpu_wh`/`cpu_wh` per node in the API. Wh of graphics cards and processor, plus
+what the user set for the rest of the PC.
+
 `qflow export <id> -o run.sh` produces standalone bash — useful to review
 exactly what will execute before running it live.
 

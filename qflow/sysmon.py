@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any
 
+from .energy import CpuCounter
 from .servers import Registry
 
 _prev: dict[str, Any] = {}
@@ -61,6 +62,17 @@ def _cpu() -> float | None:
         return round(100 * (1 - di / dt), 1) if dt else None
     except Exception:
         return None
+
+
+def _cpu_w() -> float | None:
+    """What the processor draws; None unless its counter may be read."""
+    prev, now = _prev.get("cpu_w"), time.monotonic()
+    if not prev or not prev[0].readable:             # again each time: the rule may come later
+        _prev["cpu_w"] = (CpuCounter(), now)
+        return None
+    _prev["cpu_w"] = (prev[0], now)
+    j = prev[0]()
+    return round(j / (now - prev[1]), 1) if j is not None and now > prev[1] else None
 
 
 def _mem() -> dict:
@@ -136,6 +148,7 @@ def sample(ollama_url: str, registry: Registry) -> dict:
         _last = {
             "gpus": _nvidia(),
             "cpu_pct": _cpu(),
+            "cpu_w": _cpu_w(),
             "mem": _mem(),
             "net": _net(),
             "disk": _disk(),

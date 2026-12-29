@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS runs (
     trigger_payload TEXT,
     error TEXT,
     gpu_wh REAL,
-    gpu_w_max REAL
+    gpu_w_max REAL,
+    cpu_wh REAL
 );
 
 CREATE TABLE IF NOT EXISTS node_results (
@@ -70,7 +71,7 @@ class DB:
         for col, decl in (("started_at", "TEXT"),
                           ("trigger", "TEXT NOT NULL DEFAULT 'manual'"),
                           ("trigger_payload", "TEXT"),
-                          ("gpu_wh", "REAL"), ("gpu_w_max", "REAL")):
+                          ("gpu_wh", "REAL"), ("gpu_w_max", "REAL"), ("cpu_wh", "REAL")):
             if col not in have:
                 self._x(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
 
@@ -113,20 +114,22 @@ class DB:
             (status, _now(), error, run_id),
         )
 
-    def set_energy(self, run_id: str, gpu_wh: float | None, w_max: float) -> None:
-        if gpu_wh is not None:
-            self._x("UPDATE runs SET gpu_wh = ?, gpu_w_max = ? WHERE id = ?",
-                    (round(gpu_wh, 4), round(w_max), run_id))
+    def set_energy(self, run_id: str, used: dict, w_max: float) -> None:
+        """`used` as from Meter.used(); empty = nothing was measured."""
+        if used:
+            self._x("UPDATE runs SET gpu_wh = ?, cpu_wh = ?, gpu_w_max = ? WHERE id = ?",
+                    (used["gpu_wh"], used.get("cpu_wh"), round(w_max), run_id))
 
     def energy_by_flow(self, since: str = "") -> list[dict]:
         """Measured runs created after `since`, added up per flow, biggest first.
         Tries of a single step count: they used the power too."""
         return [dict(r) for r in self._q(
             "SELECT flow_id, MAX(flow_name) AS flow_name, COUNT(*) AS runs, SUM(gpu_wh) AS gpu_wh,"
+            " SUM(cpu_wh) AS cpu_wh,"
             " SUM((julianday(COALESCE(finished_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
             "      - julianday(COALESCE(started_at, created_at))) * 86400) AS seconds"
             " FROM runs WHERE gpu_wh IS NOT NULL AND created_at >= ?"
-            " GROUP BY flow_id ORDER BY gpu_wh DESC", (since,))]
+            " GROUP BY flow_id ORDER BY SUM(gpu_wh) + COALESCE(SUM(cpu_wh), 0) DESC", (since,))]
 
     def list_pending(self) -> list[dict]:
         """Queued runs, in FIFO order — for queue position + restart recovery."""
@@ -163,7 +166,7 @@ class DB:
                     " created_at DESC, id DESC",
         "started":  "COALESCE(started_at, created_at) {d}, created_at DESC, id DESC",
         "finished": "finished_at IS NULL {d}, finished_at {d}, created_at DESC, id DESC",
-        "energy":   "gpu_wh IS NULL, gpu_wh {d}, created_at DESC, id DESC",
+        "energy":   "gpu_wh IS NULL, gpu_wh + COALESCE(cpu_wh, 0) {d}, created_at DESC, id DESC",
     }
 
     def list_runs(self, limit: int = 50, before: tuple[str, str] | None = None,

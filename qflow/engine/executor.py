@@ -332,9 +332,8 @@ def _exec_node(node: Node, ctx: _Ctx) -> tuple[str, int]:
     elif why and status == "failed":
         detail["error"] = why
         ctx.emit({"type": "warn", "node": nid, "msg": why})
-    if (wh := ctx.meter.step_wh(nid)) is not None:
-        detail["gpu_wh"] = round(wh, 4)
-        ctx.db.set_energy(run_id, ctx.meter.wh, ctx.meter.peak_w)
+    detail |= ctx.meter.used(nid)
+    ctx.db.set_energy(run_id, ctx.meter.used(), ctx.meter.peak_w)
     ctx.mark(nid, status=status, exit_code=code, duration_s=round(dur, 1))
     ctx.db.node_status(run_id, nid, status, exit_code=code,
                        log_path=str(log_path), detail=detail)
@@ -567,9 +566,8 @@ def run_flow(flow: Flow, db: DB, runs_dir: Path, conf_dir: Path,
 
     def finish(status: str, error: str | None = None) -> dict[str, Any]:
         put_away()
-        if meter.wh is not None:
-            ctx.state["gpu_wh"] = round(meter.wh, 4)
-            db.set_energy(run_id, meter.wh, meter.peak_w)
+        ctx.state |= meter.used()
+        db.set_energy(run_id, meter.used(), meter.peak_w)
         ctx.state["status"] = status
         if error:
             ctx.state["error"] = error

@@ -420,7 +420,7 @@ async function viewRuns() {
     const top = (e.flows || []).slice(0, 8).map(f => `${f.flow_name || f.flow_id}: ${fmtWh(f.wh)}${f.cost != null ? ` · ${fmtCost(f.cost, conf)}` : ''}`);
     $('#bill').innerHTML = `${e.runs ? `<span title="${esc(top.join('\n'))}">last ${e.days} days <b>${fmtWh(e.wh)}</b>${e.cost != null ? ` · <b>${esc(fmtCost(e.cost, conf))}</b>` : ''}</span>` : ''}
       <button class="quiet" id="price">${conf.price_kwh ? `${conf.price_kwh} ${esc(conf.currency)}/kWh` : 'set a price per kWh'}</button>`;
-    $('#price').onclick = async () => { if (await askPrice(conf)) { paintBill(); paint(); } };
+    $('#price').onclick = async () => { if (await askPrice(conf, e.cpu)) { paintBill(); paint(); } };
   };
   // page one repaints live (running rows tick); older pages are static
   // history appended via the keyset cursor — "load more" at the bottom
@@ -438,7 +438,7 @@ async function viewRuns() {
     <td><span class="st ${r.status}" title="${esc(r.error || '')}">${r.status}${qpos ? ` #${qpos}` : ''}</span></td>
     <td class="trig">${r.trigger === 'step' ? `only ${esc(parse(r.trigger_payload).step)}` : esc(r.trigger || 'manual')}</td>
     <td class="rundur">${queued ? 'queued' : fmtDur(Math.max(0, (Date.parse(r.finished_at || '') || Date.now()) - Date.parse(r.started_at || r.created_at)))}</td>
-    <td class="runwh" title="${r.energy ? esc(energyTip(r.energy) + (r.gpu_w_max ? `, peak ${Math.round(r.gpu_w_max)} W` : '')) : 'not measured'}">${r.energy ? `${fmtWh(r.energy.wh)}${r.energy.cost != null ? `<span class="runsub">${esc(fmtCost(r.energy.cost, conf))}</span>` : ''}` : '—'}</td>
+    <td class="runwh" title="${r.energy ? esc(energyTip(r.energy) + (r.gpu_w_max ? `. Cards' peak ${Math.round(r.gpu_w_max)} W` : '')) : 'not measured'}">${r.energy ? `${fmtWh(r.energy.wh)}${r.energy.cost != null ? `<span class="runsub">${esc(fmtCost(r.energy.cost, conf))}</span>` : ''}` : '—'}</td>
     <td>${stamp(r.started_at || r.created_at)}</td>
     <td title="${stamp(r.finished_at)}">${r.finished_at ? ago(r.finished_at) : '—'}</td>
     <td>${active.includes(r.id) ? `<button class="go danger" data-stop="${r.id}">■ stop</button>`
@@ -495,22 +495,25 @@ async function viewRuns() {
   return () => { es.close(); clearInterval(tick); };
 }
 
-function askPrice(conf) {
+function askPrice(conf, cpu) {
   return new Promise(res => {
     const w = el('div', 'modal-wrap');
     w.innerHTML = `<div class="modal"><h4>what electricity costs</h4>
       <p>Turns watt-hours into money, for past runs too.</p>
       <label class="m-lbl">price per kWh<span class="m-two"><input class="m-in" id="e-price" type="number" min="0" step="any" placeholder="0.30" value="${conf.price_kwh || ''}">
         <input class="m-in" id="e-cur" maxlength="8" placeholder="€" aria-label="currency" value="${esc(conf.currency || '')}"></span></label>
-      <label class="m-lbl">rest of the PC, watts<input class="m-in" id="e-rest" type="number" min="0" step="any" placeholder="0" value="${conf.rest_w || ''}"></label>
-      <p class="muted">Only the graphics cards can be measured. Processor, board, fans and the power supply's own losses often add 100–200 W while a run goes on; a socket meter tells.</p>
+      <p class="muted">${cpu ? 'Graphics cards and processor are measured. Nothing in a PC measures the rest, but you can add it:'
+        : 'Only the graphics cards are measured. To count the processor too, see “What a run costs” in the README. The rest you can add:'}</p>
+      <label class="m-lbl">board, memory, drives, fans, in watts<input class="m-in" id="e-rest" type="number" min="0" step="any" placeholder="often 40–80" value="${conf.rest_w || ''}"></label>
+      <label class="m-lbl">power supply efficiency, %<input class="m-in" id="e-psu" type="number" min="50" max="100" step="any" placeholder="often 90; empty = losses not counted" value="${conf.psu_pct || ''}"></label>
       <div class="m-err"></div>
       <div class="m-btns"><button class="go" data-x="0">cancel</button><button class="go primary" data-x="1">save</button></div></div>`;
     document.body.appendChild(w);
     const done = v => { w.remove(); document.removeEventListener('keydown', kd); res(v); };
     const save = async () => {
       const { status, data } = await api.put('/api/energy', { price_kwh: parseFloat($('#e-price').value) || 0,
-        currency: $('#e-cur').value, rest_w: parseFloat($('#e-rest').value) || 0 });
+        currency: $('#e-cur').value, rest_w: parseFloat($('#e-rest').value) || 0,
+        psu_pct: parseFloat($('#e-psu').value) || 0 });
       if (status === 200) done(true); else w.querySelector('.m-err').textContent = data.error || 'could not save';
     };
     const kd = e => { if (e.key === 'Escape') done(false); if (e.key === 'Enter') { e.preventDefault(); save(); } };
@@ -727,7 +730,7 @@ async function viewRun(id) {
     for (const n of nodes.slice().sort((a, b) =>
       String(a.finished_at || '').localeCompare(String(b.finished_at || '')))) {
       const ts = clock(n.finished_at || n.started_at);
-      const { duration_s: dur, gpu_wh: wh } = JSON.parse(n.detail_json || '{}');
+      const { duration_s: dur, gpu_wh = 0, cpu_wh = 0 } = JSON.parse(n.detail_json || '{}'), wh = gpu_wh + cpu_wh;
       if (n.status === 'done') feed('ev ok', n.node_id, `✓ done${dur != null ? ' ' + fmtDur(dur * 1000) : ''}${wh >= 0.1 ? ` · ${fmtWh(wh)}` : ''}`, ts);
       else if (n.status === 'failed') feed('ev err', n.node_id, `✕ failed${dur != null ? ' ' + fmtDur(dur * 1000) : ''}`, ts);
       else if (n.status === 'aborted') feed('ev warn', n.node_id, '■ aborted', ts);
@@ -783,9 +786,9 @@ async function viewRun(id) {
     // real node start times + durations come from node_results — status.json lacks them
     for (const n of lastNodes) {
       if (n.started_at) startedAt[n.node_id] = Date.parse(n.started_at);
-      const { duration_s: du, gpu_wh: wh } = JSON.parse(n.detail_json || '{}');
+      const { duration_s: du, gpu_wh = 0, cpu_wh = 0 } = JSON.parse(n.detail_json || '{}');
       if (du != null) durOf[n.node_id] = du;
-      if (wh != null) whOf[n.node_id] = wh;
+      whOf[n.node_id] = gpu_wh + cpu_wh;
     }
     if (d.run.energy) used = d.run.energy;
     conf ??= d.energy;
@@ -916,7 +919,7 @@ class Monitor {
     }
     if (s.cpu_pct != null) {
       this.hist.cpu.push(s.cpu_pct);
-      h.push(`<div class="mon"><h5>cpu · ram</h5>
+      h.push(`<div class="mon"><h5>cpu${s.cpu_w != null ? ` · ${Math.round(s.cpu_w)}w` : ''} · ram</h5>
         <div class="big">${Math.round(s.cpu_pct)}%</div>${this.gauge(s.cpu_pct, s.cpu_pct > 85 ? 'hot' : '')}
         <div class="row2"><span>mem</span><span class="v">${(s.mem?.used_gb || 0).toFixed(1)}/${s.mem?.total_gb} GiB</span></div>
         ${this.gauge(100 * (s.mem?.used_gb || 0) / (s.mem?.total_gb || 1))}

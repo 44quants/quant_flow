@@ -87,6 +87,7 @@ class EnergyBody(BaseModel):
     price_kwh: float | None = None
     currency: str | None = None
     rest_w: float | None = None
+    psu_pct: float | None = None
 
 
 class FireBody(BaseModel):
@@ -687,7 +688,7 @@ def create_app(cfg: Config) -> FastAPI:
         """What a run used so far, or in the end."""
         h = q.handles.get(run["id"])
         live = h.meter if h else None
-        return energy.bill(live.wh if live else run["gpu_wh"],
+        return energy.bill(live.used() if live else run,
                            _seconds(run["started_at"] or run["created_at"], run["finished_at"]), conf)
 
     # ------------------------------------------------------------ energy
@@ -698,9 +699,10 @@ def create_app(cfg: Config) -> FastAPI:
         conf = energy.settings(cfg.home)
         since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 36500)))).isoformat()
         flows = [{"flow_id": r["flow_id"], "flow_name": r["flow_name"], "runs": r["runs"],
-                  **energy.bill(r["gpu_wh"], r["seconds"], conf)} for r in db.energy_by_flow(since)]
+                  **energy.bill(r, r["seconds"], conf)} for r in db.energy_by_flow(since)]
         costs = [f["cost"] for f in flows if f["cost"] is not None]
         return {"days": days, "settings": conf, "flows": flows,
+                "cpu": energy.CpuCounter().readable,
                 "runs": sum(f["runs"] for f in flows), "wh": sum(f["wh"] for f in flows),
                 "cost": sum(costs) if costs else None}
 
@@ -1051,7 +1053,7 @@ def create_app(cfg: Config) -> FastAPI:
                 "GET /api/cron/preview?expr=… — next fire times",
                 "GET /api/models — ollama's and those of model servers (Basalt, llama.cpp, …); `ref` goes into a node's model · POST /api/models/pull {name} · GET /api/vram",
                 "GET /api/sys — GPUs, CPU, `loaded` = models in memory with their live tok/s, `runs` = energy of running ones",
-                "GET /api/energy?days=30 — Wh and cost per flow · PUT /api/energy {price_kwh, currency, rest_w}; every run carries `energy`",
+                "GET /api/energy?days=30 — Wh and cost per flow · PUT /api/energy {price_kwh, currency, rest_w, psu_pct}; every run carries `energy`",
                 "GET /api/secrets — names only · PUT /api/secrets {name, value} — write-once",
                 "GET /api/schedules — cron triggers + next_fire",
             ],

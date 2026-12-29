@@ -70,7 +70,7 @@ uv run qflow cancel <run_id>         # drop a PENDING run from the queue
 uv run qflow token                   # daemon auth token + login URL
 uv run qflow triggers                # every trigger across flows + next fire
 uv run qflow schedules ; qflow models ; qflow pull <model>   # models: ollama's and the servers'
-uv run qflow energy [--price 1.15 --currency zł --rest 120]  # Wh and money per flow, last 30 days
+uv run qflow energy [--price 1.15 --currency zł --rest 60 --psu 90]  # Wh and money per flow, last 30 days
 uv run qflow export <id> -o f.sh     # standalone bash (parallel + bwrap inlined)
 uv run qflow serve                   # daemon: engine + triggers + queue + UI :8400
 
@@ -104,7 +104,7 @@ curl -H "$H" -X POST :8400/api/triggers/fire -d '{"flow":"<id>","idx":0}'
 curl -X POST ':8400/api/hooks/<flow>/<name>?key=<hook_key>' -d '{...}'  # no Bearer
 curl -H "$H" ':8400/api/cron/preview?expr=0%207%20*%20*%20*'
 curl -H "$H" :8400/api/models | :8400/api/vram | :8400/api/schedules
-curl -H "$H" :8400/api/energy?days=30     # totals per flow; PUT {price_kwh, currency, rest_w}
+curl -H "$H" :8400/api/energy?days=30     # totals per flow; PUT {price_kwh, currency, rest_w, psu_pct}
 curl -H "$H" :8400/api/secrets            # names only; PUT {name,value} write-once
 curl -N -H "$H" :8400/api/events          # SSE: node_*/log/run_done/queue/trigger_fire
 ```
@@ -225,8 +225,9 @@ cron view. Deployment for real machines: systemd user unit in
   `GET /api/sys`; the run view's bottom monitor strip polls it every 2s.
   `runtimes.py` only looks: which model servers run (ollama, Basalt,
   llama.cpp), what they hold, tok/s right now (two looks at `/slots`).
-- `energy.py`: only GPU power is measurable without root. The DB keeps
-  measured GPU Wh; price and `rest_w` are applied when shown.
+- `energy.py`: the DB keeps what was measured, GPU and CPU Wh; price, `rest_w`
+  and `psu_pct` are applied when shown. The CPU's counter needs
+  `deploy/60-cpu-power.rules` (root, once), else only the cards count.
 - SSE events emitted through the queue are tagged `run_id` (incl.
   node_start/node_end/log/warn) — run views filter on it; without it a
   pending run's view absorbs a different run's node events. Global bus

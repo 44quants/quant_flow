@@ -31,7 +31,9 @@ export const fmtCost = (cost, conf) => cost == null ? ''
   : `${cost > 0 && cost < 0.01 ? '<0.01' : cost.toFixed(2)} ${conf?.currency || ''}`.trim();
 // what the number is made of, for tooltips
 export const energyTip = e => `graphics cards ${fmtWh(e.gpu_wh)}`
-  + (e.rest_wh > 0 ? ` + rest of the PC ${fmtWh(e.rest_wh)}` : '');
+  + (e.cpu_wh != null ? ` + processor ${fmtWh(e.cpu_wh)}` : '')
+  + (e.rest_wh > 0 ? ` + rest of the PC ${fmtWh(e.rest_wh)}` : '')
+  + (e.loss_wh > 0 ? ` + lost in the power supply ${fmtWh(e.loss_wh)}` : '');
 
 // ---------------------------------------------------------------- models
 // What a step's `model` says: runtime/name. The same list as in servers.py.

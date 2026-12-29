@@ -172,21 +172,36 @@ the editor you can pick Basalt, llama.cpp, vLLM or SGLang; in YAML that is
   same format and are used too. `servers_from = ""` in `config.toml` turns
   that off, another path reads another file.
 - `qflow models` lists everything you can choose, with its state.
+- **models in memory**, at the bottom of a run's page, shows what is loaded
+  right now, whichever program runs it: its memory, what it is doing and how
+  many tokens per second it does.
 
 ## What a run costs
 
-While a run goes on, the daemon reads the graphics cards' power draw and adds
-it up. **Runs** shows watt-hours per run and for the last 30 days; the run view
+While a run goes on, the daemon adds up what the graphics cards and the
+processor use. **Runs** shows watt-hours per run and for the last 30 days; the run view
 shows them live, and per step. Set a price there, or in a shell:
 
 ```bash
-qflow energy --price 1.15 --currency zł --rest 120
+qflow energy --price 1.15 --currency zł --rest 60 --psu 90
 qflow energy                            # totals per flow, last 30 days
 ```
 
-Only the graphics cards can be measured. `--rest` adds a fixed number of watts
-for the rest of the PC while a run goes on; a socket meter tells you how many.
-Runs from before this was added show `—`.
+The processor counts its own energy, but the kernel shows that to root only.
+This opens it to the `wheel` group, once and for good; `qflow doctor` says
+whether it worked:
+
+```bash
+sudo cp deploy/60-cpu-power.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=powercap
+```
+
+Nothing inside a PC measures the rest. `--rest` adds a fixed number of watts for
+board, memory, drives and fans while a run goes on, `--psu` the losses of a power
+supply with that efficiency in percent. Together that is an estimate of what the
+socket delivers; a socket meter gives you the real number to compare with.
+Runs from before energy was measured show `—`.
 
 ## Keyboard
 

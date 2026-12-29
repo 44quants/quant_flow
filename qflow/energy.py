@@ -1,9 +1,13 @@
-"""What a run cost: watt-hours of the graphics cards, and money.
+"""What a run cost: watt-hours of the graphics cards and the processor, and money.
 
 nvidia-smi says what the cards draw; sampled while a run goes on, that adds up
-to energy. It is all they drew in that time, the desktop's share included. The
-rest of the machine has no meter a normal user may read (the CPU's is for root
-only), so it is a number the user can give: `rest_w`.
+to energy. The processor counts its own (RAPL); the kernel shows that to root
+only, until deploy/60-cpu-power.rules opens it to `wheel`. Both are all they
+used in that time, the desktop's share included.
+
+Nothing in a PC measures the rest, so those are numbers the user can give:
+`rest_w`, the watts of board, memory, drives and fans, and `psu_pct`, how much
+of what the power supply takes from the socket comes out of it.
 """
 from __future__ import annotations
 
@@ -16,7 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-DEFAULTS: dict[str, Any] = {"price_kwh": 0.0, "currency": "", "rest_w": 0.0}
+DEFAULTS: dict[str, Any] = {"price_kwh": 0.0, "currency": "", "rest_w": 0.0, "psu_pct": 0.0}
+RAPL = Path("/sys/class/powercap")
 
 
 def gpu_watts() -> float | None:
@@ -34,18 +39,54 @@ def gpu_watts() -> float | None:
     return sum(got) if got else None
 
 
+class CpuCounter:
+    """Joules the processor used since the last look; None if we may not know."""
+
+    def __init__(self, root: Path = RAPL):
+        # one zone per socket; its parts and the same counter seen over mmio stay out
+        self._zones = [(z / "energy_uj", int((z / "max_energy_range_uj").read_text()))
+                       for z in sorted(root.glob("intel-rapl:*"))
+                       if z.name.count(":") == 1 and (z / "name").read_text().startswith("package")] \
+            if root.is_dir() else []
+        self._was = self._look()
+
+    def _look(self) -> list[int] | None:
+        try:
+            return [int(f.read_text()) for f, _ in self._zones] or None
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def readable(self) -> bool:
+        return self._was is not None
+
+    def __call__(self) -> float | None:
+        was, now = self._was, self._look()
+        self._was = now
+        if was is None or now is None:
+            return None
+        # the counter starts over every half an hour or so at full load
+        return sum(b - a if b >= a else b - a + top
+                   for a, b, (_, top) in zip(was, now, self._zones)) / 1e6
+
+
 class Meter:
-    """Adds up the cards' power during one run, in total and per step."""
+    """Adds up what cards and processor use during one run, in total and per step."""
 
     def __init__(self, read: Callable[[], float | None] | None = None, every_s: float = 2.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 cpu: Callable[[], float | None] | None = None):
         self._read, self._every, self._clock = read or gpu_watts, every_s, clock
+        self._cpu = cpu or CpuCounter()
         self._lock = threading.Lock()
         self._halt = threading.Event()
         self._thread: threading.Thread | None = None
         self._last: tuple[float, float] | None = None       # (when, watts)
-        self._joule = 0.0
-        self._steps: dict[str, float] = {}
+        self._joule = [0.0, 0.0]                            # cards, processor
+        self._steps: dict[str, list[float]] = {}
+        self._cpu_seen = False
+        self._cpu_w = 0.0
+        self._cpu_since = (self._clock(), 0.0)              # (when, joules then)
         self._now: dict[str, bool] = {}                     # running step → is it an agent
         self.peak_w = 0.0
 
@@ -69,18 +110,28 @@ class Meter:
 
     def _advance(self, watts: float | None = None) -> None:
         """Book the time since the last look; without a new reading at the old power."""
-        now = self._clock()
+        now, cpu = self._clock(), self._cpu()
         if self._last:
             then, was = self._last
-            j = (now - then) * (was if watts is None else (was + watts) / 2)
-            self._joule += j
             # side by side, the agents use the cards and scripts mostly don't
-            who = [s for s, agent in self._now.items() if agent] or list(self._now)
-            for s in who:
-                self._steps[s] = self._steps.get(s, 0.0) + j / len(who)
+            agents = [s for s, agent in self._now.items() if agent]
+            self._book(0, (now - then) * (was if watts is None else (was + watts) / 2),
+                       agents or list(self._now))
+            if cpu is not None:
+                self._cpu_seen = True
+                self._book(1, cpu, list(self._now))
+                t0, j0 = self._cpu_since
+                if now - t0 >= 1:
+                    self._cpu_w = (self._joule[1] - j0) / (now - t0)
+                    self._cpu_since = (now, self._joule[1])
         elif watts is None:
             return
         self._last = (now, self._last[1] if watts is None else watts)
+
+    def _book(self, what: int, joule: float, who: list[str]) -> None:
+        self._joule[what] += joule
+        for s in who:
+            self._steps.setdefault(s, [0.0, 0.0])[what] += joule / len(who)
 
     @contextlib.contextmanager
     def step(self, name: str, agent: bool = False) -> Iterator[None]:
@@ -101,23 +152,21 @@ class Meter:
             if self._last:
                 self.sample()
 
-    @property
-    def wh(self) -> float | None:
-        """Up to this moment; None while nothing was measured."""
+    def used(self, step: str = "") -> dict[str, float]:
+        """{gpu_wh, cpu_wh} up to this moment, of the run or one step. Without
+        what can't be measured, so empty while nothing was."""
         with self._lock:
             if not self._last:
-                return None
+                return {}
             if not self._halt.is_set():
                 self._advance()
-            return self._joule / 3600
+            gpu, cpu = self._steps.get(step, (0.0, 0.0)) if step else self._joule
+            return {"gpu_wh": round(gpu / 3600, 4)} | (
+                {"cpu_wh": round(cpu / 3600, 4)} if self._cpu_seen else {})
 
     @property
     def watts(self) -> float | None:
-        return self._last[1] if self._last else None
-
-    def step_wh(self, name: str) -> float | None:
-        with self._lock:
-            return self._steps.get(name, 0.0) / 3600 if self._last else None
+        return self._last[1] + self._cpu_w if self._last else None
 
 
 # ---------------------------------------------------------------- money
@@ -133,16 +182,16 @@ def settings(home: Path) -> dict[str, Any]:
 def clean(raw: dict, base: dict | None = None) -> tuple[dict[str, Any], str]:
     """(settings, complaint) from user input on top of `base`."""
     out, bad = dict(base or DEFAULTS), ""
-    for k, top in (("price_kwh", 1e6), ("rest_w", 1e5)):
+    for k, low, top in (("price_kwh", 0, 1e6), ("rest_w", 0, 1e5), ("psu_pct", 50, 100)):
         if k in raw:
             try:
                 v = float(raw[k] or 0)
             except (TypeError, ValueError):
                 v = -1.0
-            if math.isfinite(v) and 0 <= v <= top:
+            if math.isfinite(v) and (v == 0 or low <= v <= top):
                 out[k] = v
             else:
-                bad = f"{k} must be a number, 0 or more"
+                bad = f"{k} must be a number, " + (f"{low} to {top}, or 0" if low else "0 or more")
     if "currency" in raw:
         out["currency"] = str(raw["currency"] or "").strip()[:8]
     return out, bad
@@ -155,13 +204,26 @@ def save(home: Path, conf: dict[str, Any]) -> None:
     tmp.replace(home / "energy.json")
 
 
-def bill(gpu_wh: float | None, seconds: float, conf: dict[str, Any]) -> dict[str, float | None] | None:
-    """{wh, gpu_wh, rest_wh, cost} at today's price; None if never measured."""
-    if gpu_wh is None:
+def bill(used: dict[str, Any], seconds: float, conf: dict[str, Any]) -> dict[str, float | None] | None:
+    """What was measured (a run's row or Meter.used()), what the settings add to
+    it, and the cost of both: {wh, gpu_wh, cpu_wh, rest_wh, loss_wh, cost}.
+    None if never measured; cpu_wh None if only the cards were."""
+    gpu, cpu = used.get("gpu_wh"), used.get("cpu_wh")
+    if gpu is None:
         return None
     rest = conf["rest_w"] * max(0.0, seconds) / 3600
-    return {"wh": gpu_wh + rest, "gpu_wh": gpu_wh, "rest_wh": rest,
-            "cost": (gpu_wh + rest) / 1000 * conf["price_kwh"] if conf["price_kwh"] else None}
+    inside = gpu + (cpu or 0.0) + rest
+    wh = inside / (conf["psu_pct"] / 100) if conf["psu_pct"] else inside
+    return {"wh": wh, "gpu_wh": gpu, "cpu_wh": cpu, "rest_wh": rest, "loss_wh": wh - inside,
+            "cost": wh / 1000 * conf["price_kwh"] if conf["price_kwh"] else None}
+
+
+def counted(conf: dict[str, Any], cpu: bool) -> str:
+    """In words, what the numbers contain."""
+    return " + ".join(filter(None, (
+        "graphics cards", "processor" if cpu else "",
+        f"{conf['rest_w']:g} W for the rest of the PC" if conf["rest_w"] else "",
+        f"power supply losses at {conf['psu_pct']:g} %" if conf["psu_pct"] else "")))
 
 
 def fmt_wh(wh: float) -> str:

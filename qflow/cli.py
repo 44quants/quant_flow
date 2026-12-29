@@ -90,7 +90,7 @@ def _used(run: dict, conf: dict) -> str:
     a = run.get("started_at") or run["created_at"]
     b = run.get("finished_at") or datetime.now(timezone.utc).isoformat()
     s = (datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds()
-    e = energy.bill(run.get("gpu_wh"), s, conf)
+    e = energy.bill(run, s, conf)
     return " · ".join(filter(None, (energy.fmt_wh(e["wh"]), energy.fmt_cost(e["cost"], conf)))) \
         if e else "—"
 
@@ -303,14 +303,14 @@ def show(run_id: str = typer.Argument(..., help="run id (prefix ok if unique)"))
     if not nodes:
         console.print("[dim]no node results recorded[/]")
         return
-    t = Table("node", "status", "duration", "exit", "GPU energy", box=None)
+    t = Table("node", "status", "duration", "exit", "energy", box=None)
     for n in nodes:
         st = n["status"]
         t.add_row(n["node_id"], f"[{_status_color(st)}]{st}[/]",
                   _dur(n.get("started_at"), n.get("finished_at")),
                   "—" if n.get("exit_code") is None else str(n["exit_code"]),
-                  "—" if (wh := json.loads(n.get("detail_json") or "{}").get("gpu_wh")) is None
-                  else energy.fmt_wh(wh))
+                  "—" if (e := energy.bill(json.loads(n.get("detail_json") or "{}"), 0,
+                                           energy.DEFAULTS)) is None else energy.fmt_wh(e["wh"]))
     console.print(t)
 
 
@@ -567,11 +567,14 @@ def energy_report(
         days: int = typer.Option(30, min=1, help="how far back"),
         price: float = typer.Option(None, min=0, help="what a kWh costs you; 0 = don't show money"),
         currency: str = typer.Option(None, help="shown after amounts, e.g. € or zł"),
-        rest: float = typer.Option(None, min=0, help="watts the rest of the PC draws while a run "
-                                   "goes on; only the graphics cards can be measured")):
-    """What the runs cost: measured GPU energy, per flow."""
+        rest: float = typer.Option(None, min=0, help="watts of what can't be measured: board, "
+                                   "memory, drives, fans"),
+        psu: float = typer.Option(None, min=0, max=100, help="efficiency of the power supply in "
+                                  "percent, e.g. 90; 0 = leave its losses out")):
+    """What the runs cost: measured energy of graphics cards and processor, per flow."""
     cfg = load()
-    new = {k: v for k, v in (("price_kwh", price), ("currency", currency), ("rest_w", rest))
+    new = {k: v for k, v in (("price_kwh", price), ("currency", currency), ("rest_w", rest),
+                            ("psu_pct", psu))
            if v is not None}
     conf, bad = energy.clean(new, energy.settings(cfg.home))
     if bad:
@@ -580,7 +583,7 @@ def energy_report(
     if new:
         energy.save(cfg.home, conf)
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    rows = [(r, energy.bill(r["gpu_wh"], r["seconds"], conf)) for r in _db().energy_by_flow(since)]
+    rows = [(r, energy.bill(r, r["seconds"], conf)) for r in _db().energy_by_flow(since)]
     if not rows:
         console.print(f"[dim]no measured runs in the last {days} days[/]")
     else:
@@ -592,8 +595,10 @@ def energy_report(
         wh, cost = (sum(e[k] or 0 for _, e in rows) for k in ("wh", "cost"))
         console.print(f"last {days} days: [bold]{energy.fmt_wh(wh)}[/]"
                       + (f" · [bold]{energy.fmt_cost(cost, conf)}[/]" if conf["price_kwh"] else ""))
-    what = "graphics cards" + (f" + {conf['rest_w']:g} W for the rest of the PC" if conf["rest_w"] else " only")
-    console.print(f"[dim]{what} · " + (f"{conf['price_kwh']:g} {conf['currency']}/kWh" if conf["price_kwh"]
+    cpu = energy.CpuCounter().readable
+    if not cpu:
+        console.print("[dim]the processor isn't counted: see deploy/60-cpu-power.rules[/]")
+    console.print(f"[dim]{energy.counted(conf, cpu)} · " + (f"{conf['price_kwh']:g} {conf['currency']}/kWh" if conf["price_kwh"]
                   else "set a price with --price 0.30 --currency €") + "[/]")
 
 
@@ -741,6 +746,8 @@ def doctor(flow: str = typer.Option(None, "--flow", "-f",
             t.add_row("VRAM total", f"[green]{tot / 1024:.0f} GB[/]", "nvidia-smi")
     except Exception:
         pass
+    t.add_row("processor power", "[green]readable[/]" if energy.CpuCounter().readable else
+              "[yellow]no[/]", "energy of runs; opened by deploy/60-cpu-power.rules")
     # credential hygiene — the secrets store must be owner-only
     sec = CONF_DIR / "secrets.toml"
     if sec.exists():

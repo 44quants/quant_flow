@@ -232,11 +232,13 @@ sandbox:
 
 ## Energy
 
-- Only GPU power can be read without root (CPU counters are root-only), so
-  that is what is measured and stored: `runs.gpu_wh`, `runs.gpu_w_max`, and
-  `gpu_wh` per node. Parallel steps share a reading, agents first.
-- Money and the rest of the PC (`rest_w`) are worked out when shown, so a new
-  price applies to old runs too. Settings: `<data_dir>/energy.json`.
+- Measured and stored: `runs.gpu_wh`, `runs.gpu_w_max`, `runs.cpu_wh`, and
+  `gpu_wh`/`cpu_wh` per node. Parallel steps share a reading; the cards' goes
+  to agents first. The processor's counter (RAPL) is root-only until
+  `deploy/60-cpu-power.rules` is installed; `cpu_wh` stays NULL without it.
+- Everything else is worked out when shown, so a change applies to old runs
+  too: money, board/memory/drives/fans (`rest_w`), power supply losses
+  (`psu_pct`). Settings: `<data_dir>/energy.json`.
 
 ## Triggers, queue & notifications
 
@@ -362,7 +364,7 @@ POST /api/hooks/<flow>/<name>?key=…             # webhook trigger entry
 GET /api/cron/preview?expr=… GET /api/schedules # back-compat cron view
 GET/PUT /api/secrets        # names only / write-once values
 GET /api/models             POST /api/models/pull   # ollama's and the servers'
-GET /api/energy?days=30     PUT /api/energy {price_kwh, currency, rest_w}
+GET /api/energy?days=30     PUT /api/energy {price_kwh, currency, rest_w, psu_pct}
 GET /api/vram               # detected total, free now, ledger reservations
 GET /api/agent              # machine-readable manifest (QuantSieve pattern)
 ```

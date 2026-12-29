@@ -343,6 +343,7 @@ class Runs(Base):
         self.script("opencode", '#!/bin/bash\necho "args: $*"\necho "conf: $OPENCODE_CONFIG_CONTENT"\n'
                                 f'curl -s {self.url}/v1/models\n')
         self.patch(mock.patch("qflow.energy.gpu_watts", return_value=360.0))
+        self.patch(mock.patch("qflow.energy.RAPL", self.tmp / "none"))
 
     def run_flow(self, reg: Registry, handle=None):
         evs: list[dict] = []
@@ -419,10 +420,49 @@ nodes:
 
 
 class Money(Base):
+    def rapl(self, **zones: tuple[str, int]) -> Path:
+        for zone, (name, uj) in zones.items():
+            z = self.tmp / "rapl" / zone.replace("_", ":").replace("intel:", "intel-")
+            z.mkdir(parents=True, exist_ok=True)
+            (z / "name").write_text(name + "\n")
+            (z / "energy_uj").write_text(f"{uj}\n")
+            (z / "max_energy_range_uj").write_text("1000000000\n")
+        return self.tmp / "rapl"
+
+    def test_processor_counter(self):
+        root = self.rapl(intel_rapl_0=("package-0", 999_000_000), intel_rapl_0_0=("core", 5),
+                         intel_rapl_1=("package-1", 0), intel_rapl_2=("psys", 7))
+        c = energy.CpuCounter(root)
+        self.rapl(intel_rapl_0=("package-0", 2_000_000), intel_rapl_1=("package-1", 4_000_000),
+                  intel_rapl_0_0=("core", 10**9), intel_rapl_2=("psys", 10**9))
+        self.assertAlmostEqual(c(), 3 + 4)          # the first one started over at 1000 J
+        self.assertEqual(c(), 0)
+        (root / "intel-rapl:1" / "energy_uj").unlink()
+        self.assertIsNone(c())
+        self.assertFalse(c.readable)
+        self.assertFalse(energy.CpuCounter(self.tmp / "none").readable)
+
+    def test_processor_goes_to_whatever_runs(self):
+        now, joule = [0.0], [0.0]
+
+        def cpu():
+            j, joule[0] = joule[0], 0.0
+            return j
+        m = energy.Meter(read=lambda: 100.0, clock=lambda: now[0], cpu=cpu)
+        joule[0] = 1e6                              # before the run: not its own
+        m.sample()
+        with m.step("agent", agent=True), m.step("script"):
+            now[0], joule[0] = 3600, 72 * 3600
+            m.sample()
+        self.assertEqual(m.used("agent"), {"gpu_wh": 100, "cpu_wh": 36})
+        self.assertEqual(m.used("script"), {"gpu_wh": 0, "cpu_wh": 36})
+        self.assertEqual(m.used(), {"gpu_wh": 100, "cpu_wh": 72})
+        self.assertAlmostEqual(m.watts, 172)
+
     def test_meter_adds_up_and_shares_between_steps(self):
         now, watts = [0.0], [100.0]
-        m = energy.Meter(read=lambda: watts[0], clock=lambda: now[0])
-        self.assertIsNone(m.wh)
+        m = energy.Meter(read=lambda: watts[0], clock=lambda: now[0], cpu=lambda: None)
+        self.assertEqual(m.used(), {})
         m.sample()
         with m.step("agent", agent=True):
             with m.step("script"):
@@ -430,9 +470,9 @@ class Money(Base):
                 m.sample()
             now[0], watts[0] = 3600, 300.0
             m.sample()
-        self.assertAlmostEqual(m.wh, 50 + 100)      # half an hour at 100 W, then 200 on average
-        self.assertAlmostEqual(m.step_wh("agent"), 150)
-        self.assertAlmostEqual(m.step_wh("script"), 0)
+        self.assertEqual(m.used(), {"gpu_wh": 50 + 100})      # half an hour at 100 W, then 200 on average
+        self.assertEqual(m.used("agent"), {"gpu_wh": 150})
+        self.assertEqual(m.used("script"), {"gpu_wh": 0})
         self.assertEqual(m.peak_w, 300)
 
     def test_no_meter_no_numbers(self):
@@ -440,14 +480,14 @@ class Money(Base):
         with m.step("a"):
             pass
         m.stop()
-        self.assertIsNone(m.wh)
-        self.assertIsNone(energy.bill(None, 60, energy.DEFAULTS))
+        self.assertEqual(m.used(), {})
+        self.assertIsNone(energy.bill({}, 60, energy.DEFAULTS))
 
     def test_price_and_totals_over_the_api(self):
         cfg = Config(home=self.tmp, flows_dir=self.tmp / "flows", runs_dir=self.tmp / "runs",
                      conf_dir=self.tmp / "conf", db_path=self.tmp / "q.db", ollama_url=NO_OLLAMA)
         db = DB(cfg.db_path)
-        for rid, wh in (("r1", 500.0), ("r2", None)):
+        for rid, wh in (("r1", {"gpu_wh": 400.0, "cpu_wh": 100.0}), ("r2", {})):
             db.add_run(rid, "f", "F", {})
             db.set_energy(rid, wh, 640)
             db.finish_run(rid, "completed")
@@ -455,7 +495,8 @@ class Money(Base):
             c.headers["Authorization"] = f"Bearer {ensure_token(cfg.conf_dir)}"
             self.assertEqual(c.put("/api/energy", json={"price_kwh": -1}).status_code, 422)
             r = c.put("/api/energy", json={"price_kwh": 1.2, "currency": "zł"})
-            self.assertEqual(r.json()["settings"], {"price_kwh": 1.2, "currency": "zł", "rest_w": 0.0})
+            self.assertEqual(r.json()["settings"], {"price_kwh": 1.2, "currency": "zł", "rest_w": 0.0, "psu_pct": 0.0})
+            self.assertEqual(c.put("/api/energy", json={"psu_pct": 9}).status_code, 422)
             runs = {r["id"]: r["energy"] for r in c.get("/api/runs?sort=energy").json()["runs"]}
             self.assertAlmostEqual(runs["r1"]["cost"], 0.6, places=3)
             self.assertIsNone(runs["r2"])           # from before there was a meter
@@ -466,8 +507,12 @@ class Money(Base):
             self.assertIn("loaded", c.get("/api/sys").json())
 
     def test_the_rest_of_the_pc_counts_when_it_is_given(self):
-        conf = {"price_kwh": 1, "currency": "", "rest_w": 100}
-        self.assertAlmostEqual(energy.bill(500, 3600, conf)["wh"], 600)
+        conf = energy.DEFAULTS | {"price_kwh": 1, "rest_w": 100}
+        self.assertAlmostEqual(energy.bill({"gpu_wh": 500}, 3600, conf)["wh"], 600)
+        b = energy.bill({"gpu_wh": 700, "cpu_wh": 100}, 3600, conf | {"psu_pct": 90})
+        self.assertAlmostEqual(b["wh"], 1000)       # 900 inside, a tenth lost on the way
+        self.assertAlmostEqual(b["loss_wh"], 100)
+        self.assertAlmostEqual(b["cost"], 1)
         self.assertEqual([energy.fmt_wh(x) for x in (0.01, 3.14159, 142.4, 1420)],
                          ["<0.1 Wh", "3.1 Wh", "142 Wh", "1.42 kWh"])
 
