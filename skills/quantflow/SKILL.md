@@ -86,7 +86,7 @@ notify:                          # daemon-sent when the run ends
   channels:
     - desktop                          # notify-send
     - webhook: https://ntfy.sh/topic   # or {type: webhook, url: …}
-    - command: "bash notify.sh"        # gets QFLOW_* env
+    - command: "bash notify.sh"        # gets QFLOW_* env; the run's files are in $QFLOW_RUN_DIR
     - type: smtp                       # daemon resolves creds
       to: me@x; host: smtp.x; user: q@x
       password_secret: SMTP_PASS       # a secrets.toml name

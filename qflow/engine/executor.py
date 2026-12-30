@@ -215,7 +215,7 @@ def _exec_notify(node: Node, ctx: _Ctx) -> tuple[str, int]:
     elif node.channel == "command":
         ch["run"] = node.run
     nctx = {"flow": ctx.flow.id, "flow_name": ctx.flow.name, "run_id": run_id,
-            "node": nid, "status": "reached",
+            "run_dir": str(ctx.run_dir), "node": nid, "status": "reached",
             "message": node.message or "{flow_name} reached {node}",
             "trigger": ctx.trigger.get("kind", "manual")}
     ok = notify.dispatch([ch], nctx, ctx.conf_dir, ctx.emit, where=nid)

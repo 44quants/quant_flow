@@ -59,7 +59,8 @@ def _send_desktop(ch: dict, ctx: dict, timeout: float) -> tuple[bool, str]:
 
 
 def _send_webhook(ch: dict, ctx: dict, timeout: float) -> tuple[bool, str]:
-    body = {k: v for k, v in ctx.items() if not callable(v)}
+    # run_dir is a path on this computer: no business of whoever gets the message
+    body = {k: v for k, v in ctx.items() if not callable(v) and k != "run_dir"}
     body["message"] = render(ctx.get("message") or "", ctx)
     req = urllib.request.Request(
         ch["url"], data=json.dumps(body).encode(),
@@ -161,7 +162,7 @@ def run_done(flow: Any, summary: dict[str, Any], conf_dir: Path,
     except Exception:
         pass
     ctx = {"flow": flow.id, "flow_name": flow.name, "run_id": summary.get("run_id"),
-           "status": status, "error": summary.get("error") or "",
+           "run_dir": summary.get("run_dir") or "", "status": status, "error": summary.get("error") or "",
            "duration": dur,
            "message": nfy.get("message") or
                       "{flow_name} → {status}" + (" ({error})" if summary.get("error") else "") +

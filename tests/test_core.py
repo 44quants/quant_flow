@@ -131,6 +131,30 @@ nodes: [{id: a, kind: script, run: 'ls / >/dev/null && ! command -v cat', sandbo
             self.assertEqual(self.in_sandbox("cat ~/.ssh/file", **opened), "content", opened)
 
 
+class Notify(Tmp):
+    def test_a_command_gets_the_run_folder_and_a_webhook_does_not(self):
+        out = self.tmp / "told"
+        fl = self.flow(f"""
+id: n
+notify:
+  on: [failed]
+  channels:
+    - {{type: command, run: 'cat "$QFLOW_RUN_DIR/verdict.md" >> {out}'}}
+    - {{type: webhook, url: "http://127.0.0.1:9/x"}}
+nodes:
+  - {{id: a, kind: script, run: 'echo bad > "$QFLOW_RUN_DIR/verdict.md"'}}
+  - {{id: ping, kind: notify, channel: command, run: 'cat "$QFLOW_RUN_DIR/verdict.md" >> {out}'}}
+  - {{id: b, kind: script, run: 'exit 1'}}
+edges: [[a, ping], [ping, b]]
+""")
+        res = executor.run_flow(fl, DB(self.cfg.db_path), self.cfg.runs_dir, self.cfg.conf_dir, emit=lambda e: None)
+        self.assertEqual(res["status"], "failed")
+        with mock.patch.object(server.notify.urllib.request, "urlopen") as web:
+            server.notify.run_done(fl, res, self.cfg.conf_dir)
+        self.assertEqual(out.read_text(), "bad\nbad\n")
+        self.assertNotIn(str(self.cfg.runs_dir), web.call_args[0][0].data.decode())
+
+
 class Lane(Tmp):
     def test_engine_crash_fails_the_run_and_keeps_the_lane(self):
         q = server.RunQueue(self.cfg, DB(self.cfg.db_path), server.Bus())
