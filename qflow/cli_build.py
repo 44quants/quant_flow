@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Building flows from the shell — the canvas's gestures as commands.
 
 Every command reads the flow file, applies one edit from edit.py, and writes

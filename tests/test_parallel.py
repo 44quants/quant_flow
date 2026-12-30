@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Parallel fork execution tests — `parallel: true` on a declared-branches
 fork runs its chains in threads.
 

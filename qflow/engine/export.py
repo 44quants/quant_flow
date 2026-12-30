@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Bash export — compile a flow spec to a standalone script.
 
 Same execution model as the engine: nodes run one at a time; only a fork

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Model servers besides ollama, live speed, and what a run costs.
 
 A pretend llama-server is started for real, as a process of that name; no

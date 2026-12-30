@@ -26,7 +26,7 @@ Flow later means replacing the renderer, not the app. ComfyUI is a design
 reference (it proves node-graphs are AI-native), not a dependency — it's a
 whole application, not an embeddable library.
 
-Grounded in prior art: `defcon` and `fomo` both run
+Grounded in prior art: two news bots, `defcon` and `fomo`, both run
 `opencode run --agent X` headless → the agent writes `agent/out/obs.jsonl` →
 deterministic scripts (normalize/publish/git) post-process → bash wraps it all
 in locks, timeouts, kill-switches. `~/bin/run-defcon-fomo.sh` then sequences
@@ -287,6 +287,8 @@ enters node env). `kind: notify` is a real in-graph node for mid-flow pings
   make `net: full` safe, so writing a flow is a privileged act (token).
 - `sandbox.env` resolves **from secrets.toml only** — no daemon-env
   fallback (a flow can't name arbitrary vars in the daemon's env).
+- `/run` is masked in the sandbox: the session bus, the ssh agent and Docker's
+  socket would each let a step act outside of it.
 - Sandbox hide-list: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/quantflow`
   (secrets.toml + token), keyrings get tmpfs/`/dev/null` masks inside bwrap
   — even `net: full` nodes can't read them. `sandbox.show:` un-masks a path.
@@ -381,7 +383,7 @@ quant_flow/
   qflow/server.py           # FastAPI REST + SSE + static UI
   qflow/cli.py              # typer CLI
   qflow/web/                # canvas SPA (vanilla JS + SVG)
-  flows/                    # example flows (defcon-fomo as reference)
+  qflow/templates/          # example flows
   AGENTS.md                 # how agents drive qflow via /api/agent
 ```
 
@@ -406,7 +408,6 @@ quant_flow/
 6. ✅ **Bash export** — `qflow export` standalone script (level-parallel
    `&`/`wait`, `timeout -k`, bwrap argv inlined; verified parallel).
    Model pull endpoint (`POST /api/models/pull`) written, untested.
-   `flows/defcon-fomo.yaml` exists — real run pending GPU clearance.
 7. **Polish** — touch refinements on iPad (unverified on device yet).
 8. ✅ **Events & notifications** — `triggers:` spec (cron/file/flow/webhook
    + `schedule:` alias), single-lane FIFO run queue (pending→running→done,

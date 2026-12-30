@@ -3,6 +3,8 @@
 > **Intelligence in small doses** — small, local AI agents ("quants")
 > composed into flows: visual, schedulable, sandboxed.
 
+![A flow at work: a local model on two graphics cards, its log and what it costs](docs/img/run.png)
+
 Draw a UML-style activity diagram on a node-graph canvas → it becomes a
 runnable flow. Nodes are `script` (bash), `agent` (headless `opencode`),
 or `notify`; everything runs sandboxed, one run at a time, launched by
@@ -18,7 +20,7 @@ triggers (cron / file-watch / flow-chaining / webhooks) or a button.
 ## Quick start — 5 minutes
 
 ```bash
-git clone <repo> && cd quant_flow
+git clone https://github.com/44quants/quant_flow.git && cd quant_flow
 uv sync                        # install deps into .venv
 uv run qflow doctor            # sanity check — prints what's present/missing
 uv run qflow serve             # start the daemon
@@ -109,6 +111,38 @@ elsewhere — copy YAML in/out, that's it. Flows are user data: they carry
 your paths, scripts and secrets names, so they stay out of the repo
 (`flows/` is gitignored).
 
+![The same flow in the editor](docs/img/editor.png)
+
+*Two news bots in one flow: scripts collect the feeds, a local model reads them,
+a second one proofreads, scripts publish the result.*
+
+## What the sandbox stops, and what it doesn't
+
+Each step runs in [bubblewrap](https://github.com/containers/bubblewrap). It can
+read the system, but write only to its work folder and the run's folder. Scripts
+have no network unless you allow it; agents have it, they need their model.
+Logins, keys, browser profiles, QuantFlow's own token and the sockets of your
+desktop session are hidden. A step opens what it needs, in its YAML:
+
+```yaml
+sandbox:
+  net: full                    # network on
+  write: [~/backups]           # one more folder to write to
+  env: [FTP_PASS]              # a secret from secrets.toml, by name
+  show: [/run/docker.sock]     # something hidden
+```
+
+It limits accidents and curious agents; it isn't a virtual machine:
+
+- **Without `bwrap` installed, steps run unsandboxed.** `qflow doctor` says so.
+- Other files in your home folder can be read. With `net: full` they can also be
+  sent somewhere, and services on localhost can be reached.
+- What a step writes in its work folder (scripts, git hooks), or an agent in
+  opencode's folders, does harm if you run it later outside.
+- `notify` steps, `notify: command` and model servers' start commands run
+  outside, by design. So whoever can edit flows can run anything as you: run
+  only flows you have read.
+
 ## Keeping it running (production)
 
 `qflow serve` owns **everything**: triggers, the run queue,
@@ -168,7 +202,7 @@ the editor you can pick Basalt, llama.cpp, vLLM or SGLang; in YAML that is
 
   The step unloads ollama's models, starts the server, waits until it answers
   and stops it once no later step needs it. Its output is in the step's log.
-- Entries in QuantSieve's config (`~/.config/quantsieve/config.toml`) are the
+- Entries in [QuantSieve](https://github.com/44quants/quant_sieve)'s config (`~/.config/quantsieve/config.toml`) are the
   same format and are used too. `servers_from = ""` in `config.toml` turns
   that off, another path reads another file.
 - `qflow models` lists everything you can choose, with its state.
@@ -197,7 +231,7 @@ sudo udevadm control --reload
 sudo udevadm trigger --action=change --subsystem-match=powercap
 ```
 
-Once is enough for QuantFlow, QuantFit and QuantSieve, and you must be in `wheel`
+Once is enough for QuantFlow, [QuantFit](https://github.com/44quants/quant_fit) and QuantSieve, and you must be in `wheel`
 (`id` shows it). It asks for your password to copy the file; the password isn't
 stored, and the apps never run as root. The counter is locked by default because
 precise power readings can give away secrets of other programs (CVE-2020-8694);
@@ -266,3 +300,24 @@ skills/quantflow/ agent skill (flow authoring playbook)
 AGENTS.md         driving QuantFlow headless — CLI/API reference
 PLAN.md           design contract
 ```
+
+## Support
+
+This is a personal project, and **support is best effort**: I read issues when I
+have time, and can't promise answers, fixes or dates. For a problem with a flow,
+the YAML, the step's log and the output of `qflow doctor` help most. Remove
+tokens, webhook addresses and private paths first. Found a way out of the
+sandbox? Please report it privately, with "Report a vulnerability" on the
+Security page.
+
+It is developed on Arch Linux with NVIDIA cards; other setups are less tested.
+
+## License
+
+Copyright (C) 2026 Krzysztof Suchcicki. QuantFlow is free software under the
+[GNU AGPL, version 3 or later](LICENSE): you may use, change and share it. If you
+pass on a modified version, or let others use one over a network, offer them its
+source code under the same license. It comes without any warranty. QuantFlow isn't
+affiliated with Ollama or opencode.
+
+Part of [44quants](https://github.com/44quants).

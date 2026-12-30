@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """What a run cost: watt-hours of the graphics cards and the processor, and money.
 
 nvidia-smi says what the cards draw; sampled while a run goes on, that adds up

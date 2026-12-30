@@ -27,17 +27,15 @@ workflow, spec reference, and the semantics that bite.
 - **Manifest**: `GET /api/agent` — endpoints + concepts in one JSON.
 - **Flows**: YAML in the flows store — default
   `~/.local/share/quantflow/flows/`, overridable via `flows_dir` in
-  `~/.config/quantflow/config.toml` (this machine:
-  `/mnt/data/quant_flow/flows/`). **Flows are user data, not repo
+  `~/.config/quantflow/config.toml`. **Flows are user data, not repo
   content** — they contain personal paths, scripts, secrets names and
   machine specifics; `flows/` is gitignored on purpose, never commit one.
   `PUT /api/flows/<id>` accepts `{yaml}` or `{flow: <spec object>}` —
   the canvas posts the latter.
 - **Runs**: SQLite at `db_path` (default
-  `~/.local/share/quantflow/qflow.db`; this machine:
-  `/mnt/data/quant_flow/db/qflow.db`); workspaces at
+  `~/.local/share/quantflow/qflow.db`); workspaces at
   `runs_dir/<id>/{logs,artifacts,status.json,trigger.json}` (default
-  `~/.local/share/quantflow/runs`; here `/mnt/data/quant_flow/runs`).
+  `~/.local/share/quantflow/runs`).
   `data_dir` moves the remaining UI state (`flow-order.json`).
   SSE stream
   `GET /api/events`. Runs are QUEUED — `POST …/run` returns a `pending`
@@ -83,30 +81,30 @@ scheduler, kill-switch don't apply). Prefer the daemon for real work.
 ```bash
 TOKEN=$(cat ~/.config/quantflow/token)    # or `qflow token`
 H="Authorization: Bearer $TOKEN"
-curl -H "$H" :8400/api/flows              # list (all flows in the store)
-curl -H "$H" -X PUT :8400/api/flows/<id> -d '{"flow": {...}}'   # save (validates)
+curl -H "$H" localhost:8400/api/flows              # list (all flows in the store)
+curl -H "$H" -X PUT localhost:8400/api/flows/<id> --json '{"flow": {...}}'   # save (validates)
                                           # add "rev" (from GET) → 409 if it changed since
-curl -H "$H" -X POST :8400/api/flows/edit -d '{"flow":{…},"op":{"op":"add","step":"fetch","at":{"after":"a"}}}'
+curl -H "$H" -X POST localhost:8400/api/flows/edit --json '{"flow":{…},"op":{"op":"add","step":"fetch","at":{"after":"a"}}}'
                                           # → {flow, focus}; changes nothing on disk
-curl -H "$H" -X POST :8400/api/flows/validate -d '{"flow":{…}}'  # + problems[{node,msg,fix}]
-curl -H "$H" :8400/api/steps              # the step library
-curl -H "$H" :8400/api/flows/<id>/files   # what each step left when it last worked
-curl -H "$H" -X POST :8400/api/flows/<id>/run     # → {"run_id": ..., "position": n}
+curl -H "$H" -X POST localhost:8400/api/flows/validate --json '{"flow":{…}}'  # + problems[{node,msg,fix}]
+curl -H "$H" localhost:8400/api/steps              # the step library
+curl -H "$H" localhost:8400/api/flows/<id>/files   # what each step left when it last worked
+curl -H "$H" -X POST localhost:8400/api/flows/<id>/run     # → {"run_id": ..., "position": n}
                                           # body {"step": "<name>"} runs just that one
-curl -H "$H" :8400/api/runs | :8400/api/runs/<id> # status + per-node results
-curl -H "$H" :8400/api/runs/<id>/logs/<node>?offset=0   # {lines, total}
-curl -H "$H" :8400/api/runs/<id>/artifacts        # {files:[{path,size}]}; append /<path> to fetch one
-curl -H "$H" :8400/api/templates                  # starter flows with their YAML
-curl -H "$H" -X POST :8400/api/runs/<id>/stop     # running → aborted
-curl -H "$H" -X POST :8400/api/runs/<id>/cancel   # pending → cancelled
-curl -H "$H" :8400/api/triggers             # all triggers + next/last fire
-curl -H "$H" -X POST :8400/api/triggers/fire -d '{"flow":"<id>","idx":0}'
-curl -X POST ':8400/api/hooks/<flow>/<name>?key=<hook_key>' -d '{...}'  # no Bearer
-curl -H "$H" ':8400/api/cron/preview?expr=0%207%20*%20*%20*'
-curl -H "$H" :8400/api/models | :8400/api/vram | :8400/api/schedules
-curl -H "$H" :8400/api/energy?days=30     # totals per flow; PUT {price_kwh, currency, rest_w, psu_pct}
-curl -H "$H" :8400/api/secrets            # names only; PUT {name,value} write-once
-curl -N -H "$H" :8400/api/events          # SSE: node_*/log/run_done/queue/trigger_fire
+curl -H "$H" localhost:8400/api/runs | localhost:8400/api/runs/<id> # status + per-node results
+curl -H "$H" localhost:8400/api/runs/<id>/logs/<node>?offset=0   # {lines, total}
+curl -H "$H" localhost:8400/api/runs/<id>/artifacts        # {files:[{path,size}]}; append /<path> to fetch one
+curl -H "$H" localhost:8400/api/templates                  # starter flows with their YAML
+curl -H "$H" -X POST localhost:8400/api/runs/<id>/stop     # running → aborted
+curl -H "$H" -X POST localhost:8400/api/runs/<id>/cancel   # pending → cancelled
+curl -H "$H" localhost:8400/api/triggers             # all triggers + next/last fire
+curl -H "$H" -X POST localhost:8400/api/triggers/fire --json '{"flow":"<id>","idx":0}'
+curl -X POST 'localhost:8400/api/hooks/<flow>/<name>?key=<hook_key>' --json '{...}'  # no Bearer
+curl -H "$H" 'localhost:8400/api/cron/preview?expr=0%207%20*%20*%20*'
+curl -H "$H" localhost:8400/api/models | localhost:8400/api/vram | localhost:8400/api/schedules
+curl -H "$H" localhost:8400/api/energy?days=30     # totals per flow; PUT {price_kwh, currency, rest_w, psu_pct}
+curl -H "$H" localhost:8400/api/secrets            # names only; PUT {name,value} write-once
+curl -N -H "$H" localhost:8400/api/events          # SSE: node_*/log/run_done/queue/trigger_fire
 ```
 
 ## Flow spec essentials
@@ -154,8 +152,10 @@ Per-node exceptions under `sandbox:`: `net: full`, `write: [paths]`,
 `~/.config/quantflow/secrets.toml` ONLY — no daemon-env fallback),
 `show: [paths]` (un-mask a hidden credential path), `tools: [names]`,
 `open: true` (escape hatch). Credential dirs (`~/.ssh`, `~/.gnupg`,
-`~/.aws`, `~/.config/quantflow`, keyrings) are tmpfs-masked inside the
-sandbox — even `net: full` nodes can't read them. `env:` + `net: full`
+`~/.aws`, `~/.config/quantflow`, browsers, keyrings; the list is in
+`engine/sandbox.py`) are tmpfs-masked inside the sandbox — even `net: full`
+nodes can't read them. `/run` is masked too: over the session bus a step could
+start programs outside. Never bind it back by default. `env:` + `net: full`
 on one node = validator warning (exfiltration vector).
 
 Models: `model: <runtime>/<name>`; ollama is the default runtime, `basalt/`,
@@ -232,14 +232,9 @@ cron view. Deployment for real machines: systemd user unit in
   node_start/node_end/log/warn) — run views filter on it; without it a
   pending run's view absorbs a different run's node events. Global bus
   events (`queue`, `trigger_fire`, engine `warn`s) stay untagged.
-- `defcon-fomo.yaml` in the flows store (currently
-  `/mnt/data/quant_flow/flows/`, not the repo) is the faithful port of
-  both bots' run.sh
-  (sweep → agent → wait-obs → normalize → sweep → publish.sh → git
-  commit ×2 as fork branches — chain failures isolate like the original).
-  **NEVER run it without explicit user approval** — it pushes FTP and
-  commits to two production repos.
-- known-untested: real `defcon-fomo` run (production — ask first),
-  iPad touch on a real device, small-model tool-call flakiness
-  (llama3.1 serializes calls as text — persona must name the `write`
-  tool explicitly; see quant-lab history).
+- never run a user's flow to test a change: it may publish or commit for real.
+  Use a flow of your own in a temporary store (`XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`).
+- known-untested: touch on a real tablet; small-model tool-call flakiness
+  (llama3.1 serializes calls as text — the persona must name the `write` tool
+  explicitly).

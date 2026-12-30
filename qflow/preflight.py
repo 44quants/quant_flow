@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Per-flow portability preflight — `qflow doctor --flow <id>`.
 
 Scans a flow spec and reports what it needs from a host: tools named in

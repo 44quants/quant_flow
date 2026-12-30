@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Files steps leave for each other — what is there, and lending it out.
 
 A step can be run on its own (`qflow run <flow> --step <name>`, "try this

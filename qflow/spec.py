@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Flow spec — YAML schema, loading, validation.
 
 A flow is a UML activity diagram in YAML: action nodes (agent / script),

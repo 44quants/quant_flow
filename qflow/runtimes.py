@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """What is in memory right now, whichever program holds it.
 
 ollama tells through its API. Basalt and llama.cpp servers are found in /proc

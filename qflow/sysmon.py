@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """System monitor — btop-style sampling for the run view.
 
 GPUs (nvidia-smi), CPU (/proc/stat), RAM (/proc/meminfo), network

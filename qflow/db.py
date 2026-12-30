@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """SQLite store — runs and node results.
 
 Lives at ~/.local/share/quantflow/qflow.db. Mirrors the QuantSieve db.py

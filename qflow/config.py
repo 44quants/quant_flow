@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Config — $XDG_CONFIG_HOME/quantflow/config.toml + shared dirs.
 
 Defaults follow the XDG base-dir spec: config in ~/.config/quantflow, data

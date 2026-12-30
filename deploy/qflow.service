@@ -17,7 +17,7 @@ After=default.target
 [Service]
 Type=simple
 # %h = your home dir — adjust the project path if you cloned elsewhere
-ExecStart=%h/.local/bin/uv run --project %h/projects/quant_flow qflow serve
+ExecStart=%h/.local/bin/uv run --project %h/quant_flow qflow serve
 Restart=on-failure
 RestartSec=5
 # the token lives in ~/.config/quantflow/token — first serve generates it;

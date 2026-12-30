@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """What is wrong with a flow, where, and what would fix it.
 
 `spec.loads` decides whether a flow may run. This looks at the same flow the

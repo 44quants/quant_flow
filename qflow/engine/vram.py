@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """VRAM model — detection, footprints, fork-budget validation.
 
 Total: nvidia-smi sum. Node footprint: ollama /api/tags blob size × overhead

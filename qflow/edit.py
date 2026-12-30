@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Editing a flow, one gesture at a time.
 
 The canvas (POST /api/flows/edit) and the CLI (`qflow add`, `move`, `drop`…)

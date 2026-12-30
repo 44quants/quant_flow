@@ -1,6 +1,6 @@
 ---
 name: quantflow
-description: Author, validate, install and run QuantFlow flows — YAML activity-diagram specs that orchestrate local AI agents (opencode "quants") and shell scripts on a single machine. Use when asked to create or edit a QuantFlow flow, build an agent pipeline, schedule agent work, or debug why a flow fails. Triggers: "write a flow", quantflow, qflow, agent pipeline, opencode orchestration, "automate X with agents", defcon-fomo-style flows.
+description: Author, validate, install and run QuantFlow flows — YAML activity-diagram specs that orchestrate local AI agents (opencode "quants") and shell scripts on a single machine. Use when asked to create or edit a QuantFlow flow, build an agent pipeline, schedule agent work, or debug why a flow fails. Triggers: "write a flow", quantflow, qflow, agent pipeline, opencode orchestration, "automate X with agents".
 ---
 
 # QuantFlow — flow authoring
@@ -148,8 +148,11 @@ Common: `id` (required), `kind`, `run` (script), `workdir`, `agent`,
     open: true           # escape hatch — disable sandbox entirely
   ```
 - **Credential hide-list**: `~/.ssh`, `~/.gnupg`, `~/.aws`,
-  `~/.config/quantflow`, keyrings are tmpfs/`/dev/null`-masked inside the
-  sandbox — even `net: full` nodes can't read them. `show:` re-exposes.
+  `~/.config/quantflow`, browsers and keyrings are tmpfs/`/dev/null`-masked
+  inside the sandbox — even `net: full` nodes can't read them. `/run` is masked
+  as well, so `systemctl`, `notify-send`, `docker` and the ssh agent don't work
+  in a step: use a `notify` node, or open what the step needs with `show:`,
+  e.g. `show: [/run/docker.sock]`.
 - **`env:` + `net: full` on the same node = validator warning** — a
   secret plus a network is an exfiltration vector; expect the warning
   and either justify or split the node.
@@ -180,9 +183,6 @@ real content into `write`/`edit` tool arguments — they emit placeholders
    /api/generate` per line, needs `sandbox.net: full`) so the
    correction still lands when the quant's output is unusable.
 
-Working example: `defcon-proofread`/`defcon-proofcheck` in defcon-fomo
-(`defcon/.opencode/agents/proofread.md` + `scripts/proofguard.js`).
-
 ## Steps on Basalt, llama.cpp and other servers
 
 `model: basalt/<name>` with a name from `qflow models`. "running" is used as it
@@ -201,12 +201,12 @@ when no later step needs it. So:
 ```bash
 H="Authorization: Bearer $(cat ~/.config/quantflow/token)"
 qflow validate <id|file>
-curl -H "$H" :8400/api/flows/<id>            # what the daemon will run
-curl -H "$H" -X POST :8400/api/flows/<id>/run
-curl -H "$H" :8400/api/runs/<rid>   # pending→running→completed/failed/aborted/cancelled
-curl -H "$H" :8400/api/runs/<rid>/logs/<node>
-curl -H "$H" -X POST :8400/api/runs/<rid>/stop    # running → aborted
-curl -H "$H" -X POST :8400/api/runs/<rid>/cancel  # pending → cancelled
+curl -H "$H" localhost:8400/api/flows/<id>            # what the daemon will run
+curl -H "$H" -X POST localhost:8400/api/flows/<id>/run
+curl -H "$H" localhost:8400/api/runs/<rid>   # pending→running→completed/failed/aborted/cancelled
+curl -H "$H" localhost:8400/api/runs/<rid>/logs/<node>
+curl -H "$H" -X POST localhost:8400/api/runs/<rid>/stop    # running → aborted
+curl -H "$H" -X POST localhost:8400/api/runs/<rid>/cancel  # pending → cancelled
 ```
 
 What a flow costs to run: `qflow energy`, or `energy` on every run and

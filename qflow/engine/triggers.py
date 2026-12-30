@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Trigger engine — event sources that launch runs, inside qflow serve.
 
 Replaces the old cron-only Scheduler. One poll thread handles cron +
