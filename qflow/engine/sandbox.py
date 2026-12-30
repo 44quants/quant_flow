@@ -1,3 +1,5 @@
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Sandbox — bubblewrap wrapper for node execution.
 
 Strict by default: read-only filesystem except the node's workdir + run
@@ -16,9 +18,18 @@ Everything else is a per-node `sandbox:` exception in the spec:
 
 Credential hide-list: sensitive paths are masked inside every sandbox —
 dirs get a tmpfs overlay (empty), files get /dev/null — so even a
-`net: full` node can't read ~/.ssh or the secrets store. Explicit
-workdir/write/read binds (which come later in argv) win over masks;
+`net: full` node can't read ~/.ssh or the secrets store. A workdir/write
+bind of a hidden path itself, or of something in it, wins over the mask; a
+bind of a folder above it doesn't: `workdir: ~` keeps ~/.ssh hidden.
 `show:` skips a mask entirely.
+
+/run is masked too. Its sockets are doors out of the sandbox: over the
+session bus a step could have systemd start any command outside, and the ssh
+agent signs for whoever asks. A read-only mount and `net: none` stop neither.
+
+What this doesn't stop: with `net: full` a step reaches every service on
+localhost, and what it writes in its workdir (git hooks, scripts) or, for an
+agent, in opencode's own folders may be run later by you, outside.
 """
 from __future__ import annotations
 
@@ -44,8 +55,34 @@ HIDE_DIRS = (
     # opencode state may hold provider config — agents re-expose their own
     # dirs via rw binds (mounts below come later, so they win)
     "~/.cache/opencode", "~/.local/share/opencode", "~/.local/state/opencode",
+    # other agents' logins and transcripts
+    "~/.codex", "~/.claude/projects", "~/.local/share/devin",
+    # tokens of the sibling apps, which can start programs as well
+    "~/.config/quantsieve", "~/.config/quantfit", "~/.config/quantlab",
+    "~/.config/quantarm", "~/.config/quantcoop", "~/.local/share/quantcoop",
+    # browsers, mail and password managers
+    "~/.mozilla", "~/.config/mozilla", "~/.config/google-chrome", "~/.config/chromium",
+    "~/.config/BraveSoftware", "~/.config/vivaldi", "~/.config/microsoft-edge",
+    "~/.thunderbird", "~/.config/Bitwarden", "~/.config/1Password", "~/.1password",
+    "~/.config/op", "~/.local/share/kwalletd",
+    # cloud tools
+    "~/.config/gcloud", "~/.config/rclone", "~/.config/sops",
 )
-HIDE_FILES = ("~/.netrc", "~/.git-credentials")
+HIDE_FILES = (
+    "~/.netrc", "~/.git-credentials", "~/.npmrc", "~/.pypirc",
+    "~/.cargo/credentials.toml", "~/.claude.json", "~/.claude/.credentials.json",
+    "~/.claude/history.jsonl", "~/.ollama/id_ed25519",
+    "~/.bash_history", "~/.zsh_history", "~/.python_history",
+)
+
+# what programs need from /run although it is masked: name lookup (plain files,
+# not the resolver's socket, which would answer even with `net: none`) and NixOS
+RUN_KEEP = (
+    "/run/systemd/resolve/stub-resolv.conf", "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf", "/run/NetworkManager/no-stub-resolv.conf",
+    "/run/resolvconf/resolv.conf",
+    "/run/current-system", "/run/opengl-driver",
+)
 
 
 def available() -> bool:
@@ -123,17 +160,30 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str], *,
     if resolved_net == "none":
         args.append("--unshare-net")
 
-    # credential masks — applied before rw binds so explicit workdir/write
-    # paths still win (later mounts override earlier ones)
-    shown = {str(Path(p).expanduser()) for p in sb.get("show", []) or []}
-    for d in (*HIDE_DIRS, str(CONF_DIR)):
+    # Mounts below /: a later one covers an earlier one, so they are applied from
+    # the outermost folder inwards. At the same path the bind beats the mask.
+    mounts: list[tuple[tuple[int, int], list[str]]] = []
+
+    def mount(path: str, rank: int, *argv: str) -> None:
+        real = Path(path)       # "$RUN_DIR" of an export isn't known yet: last
+        depth = len(real.resolve().parts) if real.is_absolute() else 1000
+        mounts.append(((depth, rank), list(argv)))
+
+    shown = [Path(p).expanduser() for p in sb.get("show", []) or []]
+    masks: list[Path] = []
+    for d in ("/run", *HIDE_DIRS, str(CONF_DIR)):
         p = Path(d).expanduser()
-        if p.exists() and str(p) not in shown:
-            args += ["--tmpfs", str(p)]
+        if p.exists() and p not in shown:
+            masks.append(p.resolve())
+            mount(str(p), 0, "--tmpfs", str(p.resolve()))
     for f in HIDE_FILES:
         p = Path(f).expanduser()
-        if p.exists() and str(p) not in shown:
-            args += ["--ro-bind", "/dev/null", str(p)]
+        if p.exists() and p not in shown:
+            mount(str(p), 0, "--ro-bind", "/dev/null", str(p.resolve()))
+    keep = [Path(p) for p in RUN_KEEP if Path("/run") not in shown]
+    for p in (*keep, *shown):       # a shown path may lie inside a masked folder
+        if any(p.resolve().is_relative_to(m) for m in masks):
+            mount(str(p), 1, "--ro-bind-try", str(p), str(p))
 
     rw_paths: list[str] = [str(run_dir)]
     if node.workdir:
@@ -142,7 +192,9 @@ def wrap(cmd: list[str], node: Node, run_dir: Path, env: dict[str, str], *,
         rw_paths += [str(p) for p in _agent_rw_dirs() if p.exists()]
     rw_paths += [str(Path(p).expanduser()) for p in sb.get("write", []) or []]
     for p in rw_paths:
-        args += ["--bind", p, p]
+        mount(p, 2, "--bind", p, p)
+    for _, argv in sorted(mounts, key=lambda m: m[0]):
+        args += argv
 
     tools = tool_names(node)
     if tools:

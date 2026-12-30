@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Krzysztof Suchcicki
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Regression tests: secrets hygiene, run lane, triggers, API, export.
 
 Run: uv run python -m unittest -v tests/test_core.py
@@ -6,6 +8,7 @@ No ollama, GPU or real config needed — everything lives in a temp dir.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -81,6 +84,51 @@ id: t
 nodes: [{id: a, kind: script, run: 'ls / >/dev/null && ! command -v cat', sandbox: {tools: [ls]}}]
 """)
         self.assertEqual(res["status"], "completed", self.log(res, "a"))
+
+    def in_sandbox(self, script: str, **node) -> str:
+        fl = self.flow("id: s\nnodes: [{id: a, kind: script, run: x}]").nodes["a"]
+        fl.workdir = node.pop("workdir", "")
+        fl.sandbox = node
+        argv, env, _ = sandbox.wrap(["bash", "-c", script], fl, self.tmp,
+                                    {"PATH": os.environ["PATH"], "HOME": str(self.home)})
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def fake_home(self) -> None:
+        self.home = self.tmp / "home"
+        for d in (".ssh", ".codex", "work"):
+            (self.home / d).mkdir(parents=True)
+            (self.home / d / "file").write_text("content")
+        (self.home / ".netrc").write_text("password")
+        p = mock.patch.dict(os.environ, HOME=str(self.home))
+        p.start()
+        self.addCleanup(p.stop)
+
+    @unittest.skipUnless(sandbox.available(), "needs bwrap")
+    def test_no_socket_of_the_session_is_in_reach(self):
+        self.home = self.tmp
+        for net in ("none", "full"):
+            self.assertEqual(self.in_sandbox("find /run -type s", net=net), "")
+        real = Path("/etc/resolv.conf").resolve()       # names still resolve
+        if real.is_file():
+            self.assertTrue(self.in_sandbox("cat /etc/resolv.conf"))
+
+    @unittest.skipUnless(sandbox.available(), "needs bwrap")
+    def test_a_workdir_above_hidden_folders_keeps_them_hidden(self):
+        self.fake_home()
+        see = "cat ~/.ssh/file ~/.codex/file ~/.netrc 2>/dev/null; cat ~/work/file"
+        self.assertEqual(self.in_sandbox(see), "content")
+        self.assertEqual(self.in_sandbox(see, workdir=str(self.home)), "content")
+        self.assertEqual(self.in_sandbox("echo new > ~/work/file; cat ~/work/file",
+                                         workdir=str(self.home)), "new")
+
+    @unittest.skipUnless(sandbox.available(), "needs bwrap")
+    def test_show_and_write_open_a_hidden_folder(self):
+        self.fake_home()
+        for opened in ({"show": ["~/.ssh"]}, {"show": ["~/.ssh/file"]},
+                       {"write": ["~/.ssh"]}, {"workdir": str(self.home / ".ssh")}):
+            self.assertEqual(self.in_sandbox("cat ~/.ssh/file", **opened), "content", opened)
 
 
 class Lane(Tmp):
