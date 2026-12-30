@@ -3,7 +3,7 @@
 > **Intelligence in small doses** — small, local AI agents ("quants")
 > composed into flows: visual, schedulable, sandboxed.
 
-![A flow at work: a local model on two graphics cards, its log and what it costs](docs/img/run.png)
+![A flow at work: finished steps in green, a local model reading, its log and the graphics cards](docs/img/run.png)
 
 Draw a UML-style activity diagram on a node-graph canvas → it becomes a
 runnable flow. Nodes are `script` (bash), `agent` (headless `opencode`),
